@@ -199,7 +199,7 @@ class AristonAPI:
         self._blocked_until = max(self._blocked_until, current_time + cooldown)
 
     def _prepare_rate_limit_retry(
-        self, content: bytes, headers: Any, is_rate_limit_retry: bool
+        self, content: bytes, headers: Any, is_retry: bool
     ) -> Optional[tuple[int, int]]:
         """Update rate-limit state and return the wait and epoch for a retry."""
         now = time.time()
@@ -208,17 +208,14 @@ class AristonAPI:
             parsed = _parse_retry_after_seconds(headers)
 
         if parsed is None:
-            if not is_rate_limit_retry and (
-                self._rate_limit_retry_in_flight or now < self._blocked_until
-            ):
-                return None
-            self._bump_rate_limit_cooldown(now)
+            if now >= self._blocked_until:
+                self._bump_rate_limit_cooldown(now)
             return None
 
         wait_seconds = parsed + 1
         _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
         self._blocked_until = max(self._blocked_until, now + wait_seconds)
-        if is_rate_limit_retry or self._rate_limit_retry_in_flight:
+        if is_retry or self._rate_limit_retry_in_flight:
             return None
 
         return (math.ceil(self._blocked_until - now), self._rate_limit_retry_epoch)
@@ -257,9 +254,9 @@ class AristonAPI:
 
             return True
 
-        except ConnectionException:
-            raise
         except Exception as error:
+            if isinstance(error, ConnectionException) and error.args[:1] == (429,):
+                raise
             raise ConnectionException() from error
 
     def get_detailed_devices(self) -> list[Any]:
@@ -816,7 +813,7 @@ class AristonAPI:
                     return None
                 case 429:
                     return self.__handle_rate_limit(
-                        response, rate_limit_retry, method, path, params, body
+                        response, is_retry, method, path, params, body
                     )
                 case _:
                     if not is_retry:
@@ -840,7 +837,7 @@ class AristonAPI:
     def __handle_rate_limit(
         self,
         response,
-        is_rate_limit_retry: bool,
+        is_retry: bool,
         method: str,
         path: str,
         params: Optional[dict[str, Any]],
@@ -849,9 +846,7 @@ class AristonAPI:
         """Sleep out the 429 block window, retry once, per-instance deadline."""
         content = response.content
         headers = getattr(response, "headers", None)
-        retry_plan = self._prepare_rate_limit_retry(
-            content, headers, is_rate_limit_retry
-        )
+        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
         if retry_plan is not None:
             wait_seconds, epoch = retry_plan
             time.sleep(wait_seconds)
@@ -995,9 +990,9 @@ class AristonAPI:
 
             return True
 
-        except ConnectionException:
-            raise
         except Exception as error:
+            if isinstance(error, ConnectionException) and error.args[:1] == (429,):
+                raise
             raise ConnectionException() from error
 
     async def async_get_detailed_devices(self) -> list[Any]:
@@ -1798,7 +1793,7 @@ class AristonAPI:
                     case 429:
                         return await self.__async_handle_rate_limit(
                             response,
-                            rate_limit_retry,
+                            is_retry,
                             method,
                             path,
                             params,
@@ -1833,7 +1828,7 @@ class AristonAPI:
     async def __async_handle_rate_limit(
         self,
         response,
-        is_rate_limit_retry: bool,
+        is_retry: bool,
         method: str,
         path: str,
         params: Optional[dict[str, Any]],
@@ -1843,9 +1838,7 @@ class AristonAPI:
         """Sleep out the 429 block window, retry once, share the deadline."""
         content = await response.content.read()
         headers = getattr(response, "headers", None)
-        retry_plan = self._prepare_rate_limit_retry(
-            content, headers, is_rate_limit_retry
-        )
+        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
         if retry_plan is not None:
             wait_seconds, epoch = retry_plan
             await asyncio.sleep(wait_seconds)

@@ -693,18 +693,92 @@ class RateLimitTests(unittest.TestCase):
         self.assertEqual(async_exc.args, (429, b"Requests are blocked"))
         self.assertEqual(async_exc.retry_after, 60.0)
 
-    def test_bare_429_while_retry_in_flight_does_not_escalate_streak(self):
+    def test_connect_wraps_non_rate_limit_errors(self):
+        error = ConnectionException(500)
         api = _api()
+        with patch.object(api, "_post", side_effect=error):
+            with self.assertRaises(ConnectionException) as ctx:
+                api.connect()
+        self.assertEqual(ctx.exception.args, ())
+        self.assertIs(ctx.exception.__cause__, error)
+
+    def test_async_menu_discovery_stops_when_relogin_gets_http_500(self):
+        api = _api()
+        calls: list[int] = []
+        responses = [
+            _FakeAiohttpResponse(200, b"[]", []),
+            _FakeAiohttpResponse(405),
+            _FakeAiohttpResponse(500),
+            _FakeAiohttpResponse(500),
+        ]
+
+        with patch(
+            "ariston.ariston_api.aiohttp.ClientSession",
+            _fake_session_cls(responses, calls),
+        ):
+            with self.assertRaises(ConnectionException) as ctx:
+                asyncio.run(api.async_get_menu_items("gw", include_hybrid_items=True))
+
+        self.assertEqual(ctx.exception.args, ())
+        self.assertIsInstance(ctx.exception.__cause__, ConnectionException)
+        self.assertEqual(ctx.exception.__cause__.args, (500,))
+        self.assertEqual(len(calls), 4)
+        self.assertNotIn("gw", api._hybrid_menu_items)
+
+    def test_bare_429_starts_cooldown_during_an_in_flight_retry(self):
+        api = _api()
+        api._blocked_until = self.clock.now
         api._rate_limit_retry_in_flight = True
         with patch(
             "ariston.ariston_api.requests.request",
             return_value=_sync_response(429, b"Requests are blocked"),
-        ):
+        ) as http:
             with self.assertRaises(ConnectionException) as ctx:
                 api._get("https://example/api")
+            with self.assertRaises(ConnectionException):
+                api._get("https://example/api")
         self.assertEqual(ctx.exception.args, (429, "Requests are blocked"))
-        self.assertIsNone(ctx.exception.retry_after)
-        self.assertEqual(api._rate_limit_streak, 0)
+        self.assertEqual(ctx.exception.retry_after, 60.0)
+        self.assertEqual(api._rate_limit_streak, 1)
+        self.assertEqual(http.call_count, 1)
+
+    def test_timed_429_records_cooldown_without_a_second_post_retry(self):
+        url = "https://example/api"
+        body = b"Requests are blocked for 60 seconds"
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api = _api()
+                self.clock.sleeps.clear()
+                if is_async:
+                    calls = []
+                    responses = [
+                        _FakeAiohttpResponse(500),
+                        _FakeAiohttpResponse(429, body),
+                        _FakeAiohttpResponse(200),
+                    ]
+                    with patch(
+                        "ariston.ariston_api.aiohttp.ClientSession",
+                        _fake_session_cls(responses, calls),
+                    ):
+                        with self.assertRaises(ConnectionException) as ctx:
+                            asyncio.run(api._async_post(url, {}))
+                    self.assertEqual(len(calls), 2)
+                else:
+                    responses = [
+                        _sync_response(500),
+                        _sync_response(429, body),
+                        _sync_response(200),
+                    ]
+                    with patch(
+                        "ariston.ariston_api.requests.request", side_effect=responses
+                    ) as http:
+                        with self.assertRaises(ConnectionException) as ctx:
+                            api._post(url, {})
+                    self.assertEqual(http.call_count, 2)
+                self.assertEqual(ctx.exception.args[0], 429)
+                self.assertEqual(ctx.exception.retry_after, 61.0)
+                self.assertEqual(api._blocked_until, self.clock.now + 61.0)
+                self.assertEqual(self.clock.sleeps, [5])
 
 
 if __name__ == "__main__":
