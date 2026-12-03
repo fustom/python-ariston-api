@@ -215,8 +215,12 @@ class AristonGalevoDevice(AristonDevice):
 
     @property
     def zone_numbers(self) -> list[int]:
-        """Get zone number for device"""
-        return [zone.get(ZoneAttribute.NUM, 0) for zone in self.zones]
+        """Get the numbers of the visible zones."""
+        return [
+            zone.get(ZoneAttribute.NUM, 0)
+            for zone in self.zones
+            if not zone.get(ZoneAttribute.IS_HIDDEN, False)
+        ]
 
     @property
     def water_heater_current_temperature(self) -> Optional[float]:

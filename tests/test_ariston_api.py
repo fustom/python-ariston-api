@@ -424,7 +424,7 @@ class AristonAPIRequestTests(unittest.TestCase):
         api = AristonAPI("user", "password", api_url="https://example.test/api/")
         requests = []
 
-        async def get(path):
+        async def get(path, *, retry_on_http_500=True):
             requested = path.split("menuItems=", 1)[1]
             requests.append(requested)
             if requested == "123,125,115":
@@ -519,7 +519,7 @@ class AristonAPIRequestTests(unittest.TestCase):
                     results.append(api.get_menu_items("gw-1", include_hybrid_items=True))
                     results.append(api.get_menu_items("gw-1", include_hybrid_items=True))
             else:
-                async def async_handle(path):
+                async def async_handle(path, *, retry_on_http_500=True):
                     return handle(path)
 
                 async def exercise():
@@ -570,7 +570,7 @@ class AristonAPIRequestTests(unittest.TestCase):
                         api._hybrid_menu_items_expires_at["gw-1"] = 0.0
                         refreshed = api.get_menu_items("gw-1", include_hybrid_items=True)
                 else:
-                    async def async_handle(path):
+                    async def async_handle(path, *, retry_on_http_500=True):
                         return handle(path)
 
                     async def exercise():
@@ -594,7 +594,7 @@ class AristonAPIRequestTests(unittest.TestCase):
     def test_async_menu_items_do_not_cache_partial_discovery_on_429(self):
         api = AristonAPI("user", "password", api_url="https://example.test/api/")
 
-        async def get(path):
+        async def get(path, *, retry_on_http_500=True):
             requested = path.split("menuItems=", 1)[1]
             if requested == "349,348":
                 raise ConnectionException(429, b"Requests are blocked")
