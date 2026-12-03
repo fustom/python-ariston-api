@@ -332,10 +332,11 @@ class AristonAPI:
 
     @staticmethod
     def get_items(features: dict[str, Any]) -> list[dict[str, int]]:
-        """Get the Final[str] strings from DeviceProperies and ThermostatProperties"""
+        """Get device properties and thermostat properties for visible zones."""
         items: list[dict[str, Any]] = DeviceProperties.list(0)
         for zone in features[DeviceFeatures.ZONES]:
-            items.extend(ThermostatProperties.list(zone[ZoneAttribute.NUM]))
+            if not zone.get(ZoneAttribute.IS_HIDDEN, False):
+                items.extend(ThermostatProperties.list(zone[ZoneAttribute.NUM]))
         return items
 
     def get_properties(
@@ -1272,7 +1273,8 @@ class AristonAPI:
             group_query = ",".join(str(item.value) for item in group)
             try:
                 additional_items = await self._async_get(
-                    _menu_items_path(self.__api_url, gw_id, group_query)
+                    _menu_items_path(self.__api_url, gw_id, group_query),
+                    retry_on_http_500=False,
                 )
                 group_ids = _collect_menu_item_ids(additional_items or [], group)
                 group_queries = [group_query] if additional_items else []
@@ -1284,7 +1286,9 @@ class AristonAPI:
                         self.__api_url, gw_id, str(menu_item.value)
                     )
                     try:
-                        item_response = await self._async_get(item_path)
+                        item_response = await self._async_get(
+                            item_path, retry_on_http_500=False
+                        )
                     except ConnectionException as item_error:
                         _raise_unless_http_500(item_error)
                         incomplete = True
@@ -1751,6 +1755,8 @@ class AristonAPI:
         is_retry: bool = False,
         timeout_seconds: int = 30,
         rate_limit_retry: bool = False,
+        *,
+        retry_on_http_500: bool = True,
     ) -> Optional[dict[str, Any]]:
         """Async request with aiohttp"""
         if not rate_limit_retry and time.time() < self._blocked_until:
@@ -1800,6 +1806,8 @@ class AristonAPI:
                             body,
                             timeout_seconds,
                         )
+                    case 500 if not retry_on_http_500:
+                        raise ConnectionException(response.status)
                     case _:
                         if not is_retry:
                             await asyncio.sleep(5)
@@ -1852,7 +1860,13 @@ class AristonAPI:
         raise self._rate_limit_exception(content)
 
     async def _async_get(
-        self, path: str, params: Optional[dict[str, Any]] = None
+        self,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        *,
+        retry_on_http_500: bool = True,
     ) -> Any:
         """Async GET request"""
-        return await self.__async_request("GET", path, params, None)
+        return await self.__async_request(
+            "GET", path, params, None, retry_on_http_500=retry_on_http_500
+        )
