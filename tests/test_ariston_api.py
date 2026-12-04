@@ -570,6 +570,70 @@ class AristonAPIRequestTests(unittest.TestCase):
                 with self.subTest(is_async=is_async, failure_status=failure_status):
                     run_case(is_async, failure_status)
 
+    def test_grouped_menu_mode_expires_and_tries_the_combined_request_again(self):
+        groups = ["123,125,115", "349,348", "337,340,341", "127"]
+        combined_query = "124,119," + ",".join(groups)
+        grouped_requests = ["124,119", *groups]
+
+        def run_case(is_async, combined_fails_again):
+            api = AristonAPI("user", "password", api_url="https://example.test/api/")
+            requests = []
+            fail_combined = False
+
+            def handle(path):
+                requested = path.split("menuItems=", 1)[1]
+                requests.append(requested)
+                if fail_combined and requested == combined_query:
+                    raise ConnectionException(500)
+                return [{"id": int(item_id)} for item_id in requested.split(",")]
+
+            async def async_handle(path, *, retry_on_http_500=True):
+                return handle(path)
+
+            def call():
+                if is_async:
+                    return asyncio.run(
+                        api.async_get_menu_items("gw-1", include_hybrid_items=True)
+                    )
+                return api.get_menu_items("gw-1", include_hybrid_items=True)
+
+            with patch.object(api, "_get", side_effect=handle), patch.object(
+                api, "_async_get", new=AsyncMock(side_effect=async_handle)
+            ):
+                call()  # discovery
+                fail_combined = True
+                call()  # combined request fails: grouped mode starts
+                requests.clear()
+                call()  # grouped mode
+                self.assertEqual(requests, grouped_requests)
+                self.assertIn("gw-1", api._hybrid_menu_grouped_mode)
+                requests.clear()
+
+                fail_combined = combined_fails_again
+                api._hybrid_menu_grouped_mode["gw-1"] = 0.0
+                expired = call()
+                after = call()
+
+            expected_ids = [int(item_id) for item_id in combined_query.split(",")]
+            self.assertEqual([item["id"] for item in expired], expected_ids)
+            self.assertEqual([item["id"] for item in after], expected_ids)
+            if combined_fails_again:
+                self.assertEqual(
+                    requests, [combined_query, *grouped_requests, *grouped_requests]
+                )
+                self.assertGreater(api._hybrid_menu_grouped_mode["gw-1"], 0.0)
+            else:
+                self.assertEqual(requests, [combined_query, combined_query])
+                self.assertNotIn("gw-1", api._hybrid_menu_grouped_mode)
+                self.assertNotIn("gw-1", api._hybrid_menu_combined_queries)
+
+        for is_async in (False, True):
+            for combined_fails_again in (False, True):
+                with self.subTest(
+                    is_async=is_async, combined_fails_again=combined_fails_again
+                ):
+                    run_case(is_async, combined_fails_again)
+
     def test_incomplete_menu_discovery_expires_and_recovers_skipped_id(self):
         for is_async in (False, True):
             with self.subTest(is_async=is_async):
