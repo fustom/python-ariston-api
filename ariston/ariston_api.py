@@ -1105,6 +1105,8 @@ class AristonAPI:
         features: dict[str, Any],
         culture: str,
         use_cache: bool,
+        *,
+        retry_on_http_500: bool = True,
     ) -> Any:
         """Request a group of GALEVO properties."""
         return await self._async_post(
@@ -1116,6 +1118,7 @@ class AristonAPI:
                 "culture": culture,
             },
             timeout_seconds=90,
+            retry_on_http_500=retry_on_http_500,
         )
 
     async def _async_cached_property(
@@ -1152,7 +1155,7 @@ class AristonAPI:
         """Retry one property fresh, then cached on server error or timeout."""
         try:
             return await self._async_request_properties(
-                path, [item], features, culture, False
+                path, [item], features, culture, False, retry_on_http_500=False
             )
         except (ConnectionException, asyncio.TimeoutError) as error:
             if isinstance(error, ConnectionException) and error.args[:1] != (500,):
@@ -1169,7 +1172,7 @@ class AristonAPI:
         """Retry a pair, splitting on server error or timeout."""
         try:
             response = await self._async_request_properties(
-                path, chunk, features, culture, False
+                path, chunk, features, culture, False, retry_on_http_500=False
             )
         except (ConnectionException, asyncio.TimeoutError) as error:
             if isinstance(error, ConnectionException) and error.args[:1] != (500,):
@@ -1826,11 +1829,21 @@ class AristonAPI:
             return None
 
     async def _async_post(
-        self, path: str, body: Any, timeout_seconds: int = 30
+        self,
+        path: str,
+        body: Any,
+        timeout_seconds: int = 30,
+        *,
+        retry_on_http_500: bool = True,
     ) -> Any:
         """Async POST request"""
         return await self.__async_request(
-            "POST", path, None, body, timeout_seconds=timeout_seconds
+            "POST",
+            path,
+            None,
+            body,
+            timeout_seconds=timeout_seconds,
+            retry_on_http_500=retry_on_http_500,
         )
 
     async def __async_handle_rate_limit(
