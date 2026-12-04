@@ -238,6 +238,20 @@ class AristonGalevoDeviceTests(unittest.TestCase):
             items.append(row)
         return {"items": items}
 
+    def test_zone_numbers_includes_only_visible_zones(self):
+        device = self.make_device()
+        hidden_zone = {ZoneAttribute.NUM: 2, ZoneAttribute.IS_HIDDEN: True}
+        device.features[DeviceFeatures.ZONES] = [
+            {ZoneAttribute.NUM: 1, ZoneAttribute.IS_HIDDEN: False},
+            hidden_zone,
+            {ZoneAttribute.NUM: 3},
+        ]
+
+        self.assertEqual(device.zone_numbers, [1, 3])
+
+        device.features[DeviceFeatures.ZONES] = [hidden_zone]
+        self.assertEqual(device.zone_numbers, [])
+
     def test_metadata_properties_zone_controls_and_item_lookup_defaults(self):
         device = self.make_device()
         self.assertTrue(device.plant_mode_supported)
