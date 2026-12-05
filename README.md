@@ -138,3 +138,23 @@ Async
 ```python3
 await device.async_update_energy()
 ```
+### Get energy produced (GALEVO heat pumps)
+The Ariston NET web app reports the energy a heat pump produced. These calls log in to the web app with the same username and password.
+
+Sync
+```python3
+device.update_metering()
+```
+Async
+```python3
+await device.async_update_metering()
+```
+Then read a total in kWh, for example the heat produced for space heating yesterday:
+```python3
+from ariston.const import MeteringPeriod, MeteringSeries, MeteringTab
+
+device.get_metering_total(
+    MeteringTab.PRODUCED_ENERGY, MeteringSeries.HEATING, MeteringPeriod.PREVIOUS_DAY
+)
+```
+Day periods are made of two-hour bins that fill in after each bin ends. Month and year periods only count days that have ended.

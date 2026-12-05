@@ -20,6 +20,9 @@ from .const import (
     GasEnergyUnit,
     GasType,
     HOLIDAY_DATE_FORMAT,
+    MeteringPeriod,
+    MeteringSeries,
+    MeteringTab,
     PlantMode,
     PropertyType,
     ThermostatProperties,
@@ -49,6 +52,7 @@ class AristonGalevoDevice(AristonDevice):
         self.language_tag = language_tag
         self.consumptions_settings: dict[str, Any] = {}
         self.energy_account: dict[str, Any] = {}
+        self.metering_data: dict[str, Any] = {}
         self.menu_items: list[dict[str, Any]] = []
 
     @property
@@ -113,6 +117,10 @@ class AristonGalevoDevice(AristonDevice):
         self.custom_features[DeviceProperties.IS_QUIET] = (
             self.is_quiet_value is not None
         )
+        if self.plant_mode_options is not None:
+            self.custom_features[CustomDeviceFeatures.HAS_COOLING] = (
+                self.is_plant_mode_options_contains_cooling
+            )
 
     def _should_include_hybrid_menu_items(self) -> bool:
         """Return True if the device is a hybrid or heat pump system."""
@@ -1258,3 +1266,51 @@ class AristonGalevoDevice(AristonDevice):
 
         if not self.energy_account.get("LastMonth"):
             self.energy_account = self._calc_energy_account()
+
+    def update_metering(self) -> None:
+        """Update the web app's metering data from the cloud"""
+        if len(self.features) == 0:
+            self.get_features()
+        self.metering_data = self.api.get_metering_data(
+            self.gw,
+            self.features,
+            self.custom_features.get(CustomDeviceFeatures.HAS_COOLING),
+        )
+
+    async def async_update_metering(self) -> None:
+        """Async update the web app's metering data from the cloud"""
+        if len(self.features) == 0:
+            await self.async_get_features()
+        self.metering_data = await self.api.async_get_metering_data(
+            self.gw,
+            self.features,
+            self.custom_features.get(CustomDeviceFeatures.HAS_COOLING),
+        )
+
+    def get_metering_total(
+        self, tab: MeteringTab, series: MeteringSeries, period: MeteringPeriod
+    ) -> Optional[float]:
+        """Get the kWh of a metering series summed over a period"""
+        # The web app warns that metering may not work properly while intensive
+        # logs are on.
+        if self.metering_data.get("isIntensiveLogsActive"):
+            return None
+        rows = (self.metering_data.get("asKwhRaw") or {}).get("histogramData") or []
+        row = next(
+            (
+                row
+                for row in rows
+                if row.get("tab") == tab
+                and row.get("series") == series
+                and row.get("period") == period
+            ),
+            None,
+        )
+        if row is None:
+            return None
+        values = [
+            item["y"]
+            for item in row.get("items") or []
+            if isinstance(item.get("y"), (int, float))
+        ]
+        return round(sum(values), 3) if values else None

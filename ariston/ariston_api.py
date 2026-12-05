@@ -28,6 +28,7 @@ from .const import (
     ARISTON_MENU_ITEMS,
     ARISTON_R2_HOME,
     ARISTON_R2_LOGIN_PAGE,
+    ARISTON_R2_METERING_GET_DATA,
     ARISTON_R2_SLP_GET_DATA,
     ARISTON_R2_SLP_SET_DATA,
     ARISTON_R2_USER_AGENT,
@@ -975,6 +976,57 @@ class AristonAPI:
             gw_id, self._build_nuos_r2_payload(plant_data, plant_mode=value.value)
         )
 
+    def get_metering_data(
+        self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
+    ) -> dict[str, Any]:
+        """Get the web app's metering data (energy used and produced)."""
+        if time.time() < self._blocked_until:
+            raise self._rate_limit_exception(
+                "Rate limited; skipping request until the block window ends"
+            )
+        body = {"features": features, "hasCooling": has_cooling}
+        if not self.__r2_logged_in:
+            self._r2_login()
+        try:
+            return self._r2_get_metering_data(gw_id, body)
+        except ConnectionException as error:
+            if error.args[:1] == (429,):
+                raise
+            # Session may have expired; one fresh login, then retry the read.
+            self._r2_login()
+            return self._r2_get_metering_data(gw_id, body)
+
+    def _r2_get_metering_data(
+        self, gw_id: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """POST the R2 metering request and return its data."""
+        response = self._r2_session().post(
+            ARISTON_R2_METERING_GET_DATA.format(gw_id),
+            json=body,
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise ConnectionException(response.status_code)
+        try:
+            payload = response.json()
+        except ValueError as err:
+            raise ConnectionException(
+                "R2 metering returned a non-JSON body (session expired?)"
+            ) from err
+        return self._r2_metering_data(payload)
+
+    @staticmethod
+    def _r2_metering_data(payload: Any) -> dict[str, Any]:
+        """Return the data of a successful R2 metering answer."""
+        if (
+            not isinstance(payload, dict)
+            or payload.get("ok") is not True
+            or not isinstance(payload.get("data"), dict)
+        ):
+            raise ConnectionException("R2 metering returned no data")
+        return payload["data"]
+
     async def async_connect(self) -> bool:
         """Async login to ariston cloud and get token"""
 
@@ -1544,6 +1596,51 @@ class AristonAPI:
                     ) from err
         if isinstance(body, dict) and body.get("success") is False:
             raise ConnectionException(f"R2 SetData reported failure: {body}")
+
+    async def async_get_metering_data(
+        self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
+    ) -> dict[str, Any]:
+        """Async get the web app's metering data (energy used and produced)."""
+        if time.time() < self._blocked_until:
+            raise self._rate_limit_exception(
+                "Rate limited; skipping request until the block window ends"
+            )
+        body = {"features": features, "hasCooling": has_cooling}
+        if not self.__r2_logged_in:
+            await self._async_r2_login()
+        try:
+            return await self._async_r2_get_metering_data(gw_id, body)
+        except ConnectionException as error:
+            if error.args[:1] == (429,):
+                raise
+            # Session may have expired; one fresh login, then retry the read.
+            await self._async_r2_login()
+            return await self._async_r2_get_metering_data(gw_id, body)
+
+    async def _async_r2_get_metering_data(
+        self, gw_id: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Async POST the R2 metering request and return its data."""
+        async with aiohttp.ClientSession(
+            cookie_jar=self._r2_cookies(),
+            headers={
+                "User-Agent": ARISTON_R2_USER_AGENT,
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as session:
+            async with session.post(
+                ARISTON_R2_METERING_GET_DATA.format(gw_id), json=body
+            ) as response:
+                if response.status != 200:
+                    raise ConnectionException(response.status)
+                try:
+                    payload = await response.json()
+                except (aiohttp.ContentTypeError, ValueError) as err:
+                    raise ConnectionException(
+                        "R2 metering returned a non-JSON body (session expired?)"
+                    ) from err
+        return self._r2_metering_data(payload)
 
     async def async_set_bsb_mode(self, gw_id: str, value: BsbOperativeMode) -> None:
         """Async set Bsb mode"""
