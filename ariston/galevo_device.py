@@ -801,6 +801,12 @@ class AristonGalevoDevice(AristonDevice):
             default,
         )
 
+    def _get_option_value(self, item_id: str, option_text: str) -> int:
+        """Get the option value that belongs to an option text"""
+        opt_texts = self._get_item_by_id(item_id, PropertyType.OPT_TEXTS)
+        options = self._get_item_by_id(item_id, PropertyType.OPTIONS)
+        return options[opt_texts.index(option_text)]
+
     def _get_menu_item(self, menu_item_id: int) -> Optional[dict[str, Any]]:
         """Get raw menu item dict by ID"""
         return next(
@@ -1015,18 +1021,14 @@ class AristonGalevoDevice(AristonDevice):
         """Set water heater operation mode"""
         self.set_item_by_id(
             DeviceProperties.DHW_MODE,
-            self._get_item_by_id(
-                DeviceProperties.DHW_MODE, PropertyType.OPT_TEXTS
-            ).index(operation_mode),
+            self._get_option_value(DeviceProperties.DHW_MODE, operation_mode),
         )
 
     async def async_set_water_heater_operation_mode(self, operation_mode: str):
         """Async set water heater operation mode"""
         await self.async_set_item_by_id(
             DeviceProperties.DHW_MODE,
-            self._get_item_by_id(
-                DeviceProperties.DHW_MODE, PropertyType.OPT_TEXTS
-            ).index(operation_mode),
+            self._get_option_value(DeviceProperties.DHW_MODE, operation_mode),
         )
 
     def set_automatic_thermoregulation(self, auto_thermo: bool):
@@ -1045,36 +1047,32 @@ class AristonGalevoDevice(AristonDevice):
         """Set hybrid mode"""
         self.set_item_by_id(
             DeviceProperties.HYBRID_MODE,
-            self._get_item_by_id(
-                DeviceProperties.HYBRID_MODE, PropertyType.OPT_TEXTS
-            ).index(hybrid_mode),
+            self._get_option_value(DeviceProperties.HYBRID_MODE, hybrid_mode),
         )
 
     async def async_set_hybrid_mode(self, hybrid_mode: str):
         """Async set hybrid mode"""
         await self.async_set_item_by_id(
             DeviceProperties.HYBRID_MODE,
-            self._get_item_by_id(
-                DeviceProperties.HYBRID_MODE, PropertyType.OPT_TEXTS
-            ).index(hybrid_mode),
+            self._get_option_value(DeviceProperties.HYBRID_MODE, hybrid_mode),
         )
 
     def set_buffer_control_mode(self, buffer_control_mode: str):
         """Set buffer control mode"""
         self.set_item_by_id(
             DeviceProperties.BUFFER_CONTROL_MODE,
-            self._get_item_by_id(
-                DeviceProperties.BUFFER_CONTROL_MODE, PropertyType.OPT_TEXTS
-            ).index(buffer_control_mode),
+            self._get_option_value(
+                DeviceProperties.BUFFER_CONTROL_MODE, buffer_control_mode
+            ),
         )
 
     async def async_set_buffer_control_mode(self, buffer_control_mode: str):
         """Async set buffer control mode"""
         await self.async_set_item_by_id(
             DeviceProperties.BUFFER_CONTROL_MODE,
-            self._get_item_by_id(
-                DeviceProperties.BUFFER_CONTROL_MODE, PropertyType.OPT_TEXTS
-            ).index(buffer_control_mode),
+            self._get_option_value(
+                DeviceProperties.BUFFER_CONTROL_MODE, buffer_control_mode
+            ),
         )
 
     def set_is_quiet(self, is_quiet: bool):
