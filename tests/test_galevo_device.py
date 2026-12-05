@@ -451,6 +451,81 @@ class AristonGalevoDeviceTests(unittest.TestCase):
         asyncio.run(refresh_without_features())
         async_no_features.api.async_get_features_for_device.assert_awaited_once_with("gw-1")
 
+    # Plants list only the modes they offer, so option values can have gaps.
+    OPTION_SETTER_CASES = (
+        (
+            "set_water_heater_operation_mode",
+            "water_heater_current_mode_text",
+            DeviceProperties.DHW_MODE,
+            [0, 1, 2],
+            ["Disabled", "Time Based", "Always active"],
+            "Always active",
+            2,
+        ),
+        (
+            "set_water_heater_operation_mode",
+            "water_heater_current_mode_text",
+            DeviceProperties.DHW_MODE,
+            [0, 1, 2, 5],
+            ["Disabled", "Time Based", "Always active", "Green"],
+            "Green",
+            5,
+        ),
+        (
+            "set_hybrid_mode",
+            "hybrid_mode",
+            DeviceProperties.HYBRID_MODE,
+            [0, 2, 3],
+            ["Auto", "Only HP", "Emergency only boiler"],
+            "Only HP",
+            2,
+        ),
+        (
+            "set_buffer_control_mode",
+            "buffer_control_mode",
+            DeviceProperties.BUFFER_CONTROL_MODE,
+            [0, 2],
+            ["Disabled", "Always active"],
+            "Always active",
+            2,
+        ),
+    )
+
+    def make_device_with_options(self, item_id, options, opt_texts):
+        device = self.make_device()
+        item = next(row for row in device.data["items"] if row["id"] == item_id)
+        item[PropertyType.VALUE] = options[0]
+        item[PropertyType.OPTIONS] = options
+        item[PropertyType.OPT_TEXTS] = opt_texts
+        return device
+
+    def test_option_setters_send_option_value_not_text_position(self):
+        for case in self.OPTION_SETTER_CASES:
+            setter, getter, item_id, options, opt_texts, text, value = case
+            with self.subTest(setter=setter, options=options):
+                device = self.make_device_with_options(item_id, options, opt_texts)
+
+                getattr(device, setter)(text)
+
+                device.api.set_property.assert_called_once_with(
+                    "gw-1", 0, device.features, item_id, value, options[0], "si"
+                )
+                self.assertEqual(getattr(device, getter), text)
+
+    def test_async_option_setters_send_option_value_not_text_position(self):
+        for case in self.OPTION_SETTER_CASES:
+            setter, getter, item_id, options, opt_texts, text, value = case
+            with self.subTest(setter=f"async_{setter}", options=options):
+                device = self.make_device_with_options(item_id, options, opt_texts)
+                device.api.async_set_property = AsyncMock()
+
+                asyncio.run(getattr(device, f"async_{setter}")(text))
+
+                device.api.async_set_property.assert_awaited_once_with(
+                    "gw-1", 0, device.features, item_id, value, options[0], "si"
+                )
+                self.assertEqual(getattr(device, getter), text)
+
     def test_menu_http_500_and_550_preserve_previous_items_and_refresh_state(self):
         for status in (500, 550):
             with self.subTest(status=status):
