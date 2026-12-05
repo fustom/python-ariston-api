@@ -700,6 +700,38 @@ class AristonGalevoDeviceTests(unittest.TestCase):
         asyncio.run(device.async_update_energy())
         self.assertEqual(device.energy_account, {"LastMonth": [{"elect": 3, "cool": 7}]})
 
+    def test_calculated_energy_account_sums_only_last_month_days(self):
+        device = self.make_device()
+        cases = [
+            (date(2026, 12, 5), 30),  # 30 November days, then 1-4 December
+            (date(2027, 3, 10), 28),  # 28 February days, then 1-9 March
+            (date(2027, 1, 3), 31),  # 31 December days, then 1-2 January
+            (date(2026, 12, 1), 30),  # 30 November days only
+        ]
+        for today, days_in_last_month in cases:
+            elapsed_days_this_month = today.day - 1
+            device.consumptions_sequences = [
+                {
+                    "k": ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value,
+                    "p": ConsumptionTimeInterval.LAST_MONTH.value,
+                    "v": [2] * days_in_last_month + [50] * elapsed_days_this_month,
+                },
+                {
+                    "k": ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY.value,
+                    "p": ConsumptionTimeInterval.LAST_MONTH.value,
+                    "v": [1] * days_in_last_month + [50] * elapsed_days_this_month,
+                },
+            ]
+            with (
+                self.subTest(today=today),
+                patch("ariston.galevo_device.date", wraps=date) as mock_date,
+            ):
+                mock_date.today.return_value = today
+                self.assertEqual(
+                    device._calc_energy_account(),
+                    {"LastMonth": [{"elect": 2 * days_in_last_month, "cool": days_in_last_month}]},
+                )
+
     def test_heat_pump_menu_items_availability_getters_and_error_handling(self):
         device = self.make_device()
         device.features = {

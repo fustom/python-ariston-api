@@ -5,7 +5,7 @@ import asyncio
 
 import logging
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Optional
 
 from .ariston_api import AristonAPI, ConnectionException
@@ -1215,18 +1215,22 @@ class AristonGalevoDevice(AristonDevice):
 
     def _calc_energy_account(self) -> dict[str, Any]:
         """Calculate the energy account"""
+        # LAST_MONTH sequences hold one value per day from the 1st of last month
+        # up to yesterday; the first days_in_last_month values are last month's.
+        days_in_last_month = (date.today().replace(day=1) - timedelta(days=1)).day
         calculated_heating_energy = 0
         calculated_cooling_energy = 0
 
         for sequence in self.consumptions_sequences:
             if sequence["p"] == ConsumptionTimeInterval.LAST_MONTH.value:
+                last_month_values = sequence["v"][:days_in_last_month]
                 if sequence["k"] == ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY.value:
-                    calculated_cooling_energy = sum(sequence["v"])
+                    calculated_cooling_energy = sum(last_month_values)
 
                 elif (
                     sequence["k"] == ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value
                 ):
-                    calculated_heating_energy = sum(sequence["v"])
+                    calculated_heating_energy = sum(last_month_values)
 
         return {
             "LastMonth": [
