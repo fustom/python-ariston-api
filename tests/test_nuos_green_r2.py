@@ -262,9 +262,49 @@ class NuosGreenR2Tests(unittest.TestCase):
         with patch(
             "ariston.ariston_api.aiohttp.ClientSession", lambda *a, **kw: fake
         ):
-            with self.assertRaisesRegex(ConnectionException, "non-JSON body"):
+            with self.assertRaisesRegex(ConnectionException, "non-JSON body") as error:
                 asyncio.run(
                     api.async_set_nuos_mode_via_r2("GW", NuosSplitOperativeMode.GREEN)
+                )
+        self.assertTrue(
+            error.exception.__cause__ is None and error.exception.__context__ is None,
+            "The original error with private headers was retained",
+        )
+
+    def test_r2_setdata_failure_redacts_response_details(self) -> None:
+        self.longMessage = False
+        private_value = "synthetic-private-value"
+        body = {"success": False, "data": {"Cookie": private_value, "errorCode": 12}}
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api = AristonAPI("user", "password")
+                sync_session = _FakeRequestsSession()
+                sync_session.queue(_FakeRequestsResponse(json_data=body))
+                async_session = _FakeSession(_FakeResponse(200, json_data=body))
+                with (
+                    patch(
+                        "ariston.ariston_api.requests.Session", return_value=sync_session
+                    ),
+                    patch(
+                        "ariston.ariston_api.aiohttp.ClientSession",
+                        return_value=async_session,
+                    ),
+                ):
+                    if is_async:
+                        request = api._async_r2_post_set_data("GW", {})
+                        with self.assertRaises(ConnectionException) as error:
+                            asyncio.run(request)
+                    else:
+                        with self.assertRaises(ConnectionException) as error:
+                            api._r2_post_set_data("GW", {})
+
+                message = str(error.exception)
+                self.assertNotIn(
+                    private_value, message, "Private R2 value appeared in the error"
+                )
+                self.assertIn("'errorCode': 12", message)
+                self.assertEqual(
+                    body["data"]["Cookie"], private_value, "The original body changed"
                 )
 
     # -- sync twin (requests) --

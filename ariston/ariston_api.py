@@ -7,7 +7,7 @@ import math
 import re
 import time
 from typing import Any, NoReturn, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 import asyncio
 import aiohttp
@@ -55,6 +55,114 @@ _RATE_LIMIT_WAIT_LOG = "Rate limited (429) for %s seconds; waiting it out"
 _UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
 _UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
 _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
+_PROPERTY_FALLBACK_CHUNK_SIZE = 8
+_R2_GETDATA_NO_PLANT_DATA = "R2 GetData returned no plant data (session expired?)"
+_R2_SETDATA_NON_JSON = "R2 SetData returned a non-JSON body (session expired?)"
+_LOG_REDACTION = "[REDACTED]"
+_LOG_FIELD_SEPARATOR = re.compile(r"[^a-z0-9]")
+_PRIVATE_LOG_FIELDS = frozenset(
+    {
+        "accesstoken",
+        "accountemail",
+        "accountusername",
+        "adm1name",
+        "adm2name",
+        "antiforgerytoken",
+        "apikey",
+        "arauthtoken",
+        "authorization",
+        "authtoken",
+        "cityname",
+        "clientsecret",
+        "cookie",
+        "cookies",
+        "csrftoken",
+        "email",
+        "emailaddress",
+        "firstname",
+        "idtoken",
+        "lastname",
+        "lat",
+        "lng",
+        "mobilenumber",
+        "passwd",
+        "password",
+        "phone",
+        "phonenumber",
+        "postalcode",
+        "proxyauthorization",
+        "pwd",
+        "refreshtoken",
+        "requestverificationtoken",
+        "secret",
+        "sessionid",
+        "sessiontoken",
+        "setcookie",
+        "token",
+        "useremail",
+        "username",
+        "usr",
+        "xcsrftoken",
+        "xxsrftoken",
+        "xsrftoken",
+    }
+)
+
+
+def _is_private_log_field(key: str) -> bool:
+    """Recognize private fields across common spellings and separators."""
+    return _LOG_FIELD_SEPARATOR.sub("", key.lower()) in _PRIVATE_LOG_FIELDS
+
+
+def _redact_log_data(value: Any) -> Any:
+    """Copy JSON for logs and error messages while masking private values."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                _LOG_REDACTION
+                if isinstance(key, str) and _is_private_log_field(key)
+                else _redact_log_data(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_log_data(item) for item in value]
+    return value
+
+
+def _redact_log_url(path: str) -> str:
+    """Mask URL credentials without changing diagnostic endpoint or query values."""
+    try:
+        parts = urlsplit(path)
+    except ValueError:
+        return "[invalid URL]"
+
+    query = []
+    for parameter in parts.query.split("&"):
+        key, separator, _ = parameter.partition("=")
+        if separator and _is_private_log_field(unquote_plus(key)):
+            parameter = f"{key}={_LOG_REDACTION}"
+        query.append(parameter)
+    return parts._replace(
+        netloc=parts.netloc.rsplit("@", 1)[-1],
+        query="&".join(query),
+        fragment="",
+    ).geturl()
+
+
+def _log_request(method: str, path: str, params: Optional[dict[str, Any]]) -> None:
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        _LOGGER.debug(
+            "Request method %s, path: %s, params: %s",
+            method,
+            _redact_log_url(path),
+            _redact_log_data(params),
+        )
+
+
+def _log_response_json(value: Any) -> None:
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        _LOGGER.debug("Response %s", _redact_log_data(value))
 
 
 def _parse_block_seconds(content: bytes) -> Optional[int]:
@@ -154,6 +262,28 @@ class ConnectionException(Exception):
         super().__init__(*args)
         self.retry_after = retry_after
 
+    def __str__(self) -> str:
+        if self.args[:1] == (429,):
+            return "Rate limited (HTTP 429)"
+        return super().__str__()
+
+    def __repr__(self) -> str:
+        if self.args[:1] == (429,):
+            return f"{type(self).__name__}(429)"
+        return super().__repr__()
+
+
+async def _async_read_response_json(
+    response: aiohttp.ClientResponse, error_message: str
+) -> Any:
+    """Translate a content type error without keeping either set of headers."""
+    try:
+        return await response.json()
+    except aiohttp.ContentTypeError:
+        # Raise outside the handler so the error does not retain the headers.
+        pass
+    raise ConnectionException(error_message)
+
 
 class AristonAPI:
     """Ariston API class"""
@@ -220,7 +350,12 @@ class AristonAPI:
         self._blocked_until = max(self._blocked_until, current_time + cooldown)
 
     def _prepare_rate_limit_retry(
-        self, content: bytes, headers: Any, is_retry: bool
+        self,
+        content: bytes,
+        headers: Any,
+        is_retry: bool,
+        *,
+        retry_on_http_429: bool = True,
     ) -> Optional[tuple[int, int]]:
         """Update rate-limit state and return the wait and epoch for a retry."""
         now = time.time()
@@ -234,8 +369,13 @@ class AristonAPI:
             return None
 
         wait_seconds = parsed + 1
-        _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
         self._blocked_until = max(self._blocked_until, now + wait_seconds)
+        if not retry_on_http_429:
+            _LOGGER.warning(
+                "Rate limited (429); cooling down for %s seconds", wait_seconds
+            )
+            return None
+        _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
         if is_retry or self._rate_limit_retry_in_flight:
             return None
 
@@ -839,12 +979,7 @@ class AristonAPI:
             "ar.authToken": self.__token,
         }
 
-        _LOGGER.debug(
-            "Request method %s, path: %s, params: %s",
-            method,
-            path,
-            params,
-        )
+        _log_request(method, path, params)
         response = requests.request(
             method, path, params=params, json=body, headers=headers, timeout=30
         )
@@ -872,7 +1007,7 @@ class AristonAPI:
             self._rate_limit_streak = 0
         if len(response.content) > 0:
             json = response.json()
-            _LOGGER.debug("Response %s", json)
+            _log_response_json(json)
             return json
 
         return None
@@ -1008,9 +1143,7 @@ class AristonAPI:
             # An expired R2 forms-auth session redirects to the login page:
             # HTTP 200 text/html. Surface as ConnectionException so the
             # caller's fresh-login retry fires.
-            raise ConnectionException(
-                "R2 GetData returned no plant data (session expired?)"
-            ) from err
+            raise ConnectionException(_R2_GETDATA_NO_PLANT_DATA) from err
 
     def _r2_post_set_data(self, gw_id: str, payload: dict[str, Any]) -> None:
         """POST the R2 SetData envelope and validate the response."""
@@ -1026,11 +1159,11 @@ class AristonAPI:
         try:
             body = response.json()
         except ValueError as err:
-            raise ConnectionException(
-                "R2 SetData returned a non-JSON body (session expired?)"
-            ) from err
+            raise ConnectionException(_R2_SETDATA_NON_JSON) from err
         if isinstance(body, dict) and body.get("success") is False:
-            raise ConnectionException(f"R2 SetData reported failure: {body}")
+            raise ConnectionException(
+                f"R2 SetData reported failure: {_redact_log_data(body)}"
+            )
 
     def set_nuos_mode_via_r2(self, gw_id: str, value: NuosSplitOperativeMode) -> None:
         """Set a Nuos Split operative mode through the R2 web app.
@@ -1226,7 +1359,7 @@ class AristonAPI:
         items = self.get_items(features)
         try:
             properties = await self._async_request_properties(
-                path, items, features, culture, False
+                path, items, features, culture, False, retry_on_http_500=False
             )
         except (ConnectionException, asyncio.TimeoutError) as error:
             if (
@@ -1235,7 +1368,9 @@ class AristonAPI:
             ) or not items:
                 raise
             _LOGGER.warning(
-                "GALEVO properties batch failed with HTTP 500 or timed out; retrying in pairs"
+                "GALEVO properties batch of %s items failed (%s); trying smaller requests or cache",
+                len(items),
+                "HTTP 500" if isinstance(error, ConnectionException) else "timeout",
             )
             properties = await self._async_recover_properties(
                 path, items, features, culture, error
@@ -1265,6 +1400,7 @@ class AristonAPI:
             },
             timeout_seconds=90,
             retry_on_http_500=retry_on_http_500,
+            retry_on_http_429=False,
         )
 
     async def _async_cached_property(
@@ -1291,23 +1427,6 @@ class AristonAPI:
             )
             raise
 
-    async def _async_recover_property(
-        self,
-        path: str,
-        item: dict[str, Any],
-        features: dict[str, Any],
-        culture: str,
-    ) -> Any:
-        """Retry one property fresh, then cached on server error or timeout."""
-        try:
-            return await self._async_request_properties(
-                path, [item], features, culture, False, retry_on_http_500=False
-            )
-        except (ConnectionException, asyncio.TimeoutError) as error:
-            if isinstance(error, ConnectionException) and error.args[:1] != (500,):
-                raise
-            return await self._async_cached_property(path, item, features, culture)
-
     async def _async_recover_property_chunk(
         self,
         path: str,
@@ -1315,7 +1434,7 @@ class AristonAPI:
         features: dict[str, Any],
         culture: str,
     ) -> list[dict[str, Any]]:
-        """Retry a pair, splitting on server error or timeout."""
+        """Split a failed chunk, or use the cache for a single property."""
         try:
             response = await self._async_request_properties(
                 path, chunk, features, culture, False, retry_on_http_500=False
@@ -1327,15 +1446,15 @@ class AristonAPI:
                 response = await self._async_cached_property(
                     path, chunk[0], features, culture
                 )
-                return response.get("items", []) if response else []
-            recovered = []
-            for item in chunk:
-                response = await self._async_recover_property(
-                    path, item, features, culture
+            else:
+                middle = (len(chunk) + 1) // 2
+                left = await self._async_recover_property_chunk(
+                    path, chunk[:middle], features, culture
                 )
-                if response:
-                    recovered.extend(response.get("items", []))
-            return recovered
+                right = await self._async_recover_property_chunk(
+                    path, chunk[middle:], features, culture
+                )
+                return left + right
         return response.get("items", []) if response else []
 
     async def _async_recover_properties(
@@ -1346,15 +1465,24 @@ class AristonAPI:
         culture: str,
         initial_error: ConnectionException | asyncio.TimeoutError,
     ) -> dict[str, Any]:
-        """Collect pair retries, preserving the original error if none succeed."""
+        """Collect smaller requests or a cached value after the full batch fails."""
         properties = {"features": features, "items": []}
-        for index in range(0, len(items), 2):
-            chunk = items[index : index + 2]
-            properties["items"].extend(
-                await self._async_recover_property_chunk(
-                    path, chunk, features, culture
-                )
+        if len(items) == 1:
+            response = await self._async_cached_property(
+                path, items[0], features, culture
             )
+            if response:
+                properties["items"].extend(response.get("items", []))
+        else:
+            chunk_size = _PROPERTY_FALLBACK_CHUNK_SIZE
+            if len(items) <= chunk_size:
+                chunk_size = (len(items) + 1) // 2
+            for index in range(0, len(items), chunk_size):
+                properties["items"].extend(
+                    await self._async_recover_property_chunk(
+                        path, items[index : index + chunk_size], features, culture
+                    )
+                )
         if not properties["items"]:
             raise initial_error
         return properties
@@ -1625,15 +1753,15 @@ class AristonAPI:
                         f"R2 GetData returned HTTP {response.status}"
                     )
                 try:
-                    body = await response.json()
+                    body = await _async_read_response_json(
+                        response, _R2_GETDATA_NO_PLANT_DATA
+                    )
                     return body["data"]["plantData"]
-                except (aiohttp.ContentTypeError, KeyError, ValueError) as err:
+                except (KeyError, ValueError) as err:
                     # An expired R2 forms-auth session redirects to the login
                     # page: HTTP 200 text/html. Surface as ConnectionException
                     # so the caller's fresh-login retry fires.
-                    raise ConnectionException(
-                        "R2 GetData returned no plant data (session expired?)"
-                    ) from err
+                    raise ConnectionException(_R2_GETDATA_NO_PLANT_DATA) from err
 
     async def async_set_nuos_mode_via_r2(
         self, gw_id: str, value: NuosSplitOperativeMode
@@ -1687,16 +1815,18 @@ class AristonAPI:
                         f"R2 SetData returned HTTP {response.status}"
                     )
                 try:
-                    body = await response.json()
-                except (aiohttp.ContentTypeError, ValueError) as err:
+                    body = await _async_read_response_json(
+                        response, _R2_SETDATA_NON_JSON
+                    )
+                except ValueError as err:
                     # An expired session turns the POST into a redirect to
                     # the login page (HTTP 200 text/html) — auth failure,
                     # not success.
-                    raise ConnectionException(
-                        "R2 SetData returned a non-JSON body (session expired?)"
-                    ) from err
+                    raise ConnectionException(_R2_SETDATA_NON_JSON) from err
         if isinstance(body, dict) and body.get("success") is False:
-            raise ConnectionException(f"R2 SetData reported failure: {body}")
+            raise ConnectionException(
+                f"R2 SetData reported failure: {_redact_log_data(body)}"
+            )
 
     async def async_get_metering_data(
         self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
@@ -1960,6 +2090,7 @@ class AristonAPI:
         rate_limit_retry: bool = False,
         *,
         retry_on_http_500: bool = True,
+        retry_on_http_429: bool = True,
     ) -> Optional[dict[str, Any]]:
         """Async request with aiohttp"""
         if not rate_limit_retry and time.time() < self._blocked_until:
@@ -1971,12 +2102,7 @@ class AristonAPI:
             "ar.authToken": self.__token,
         }
 
-        _LOGGER.debug(
-            "Request method %s, path: %s, params: %s",
-            method,
-            path,
-            params,
-        )
+        _log_request(method, path, params)
 
         # GALEVO property batches can take longer than other API requests.
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -1986,12 +2112,26 @@ class AristonAPI:
             )
 
             if not response.ok:
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug(
+                        "HTTP %s for %s %s",
+                        response.status,
+                        method,
+                        _redact_log_url(path),
+                    )
                 match response.status:
                     case 405:
                         if not is_retry:
                             if await self.async_connect():
                                 return await self.__async_request(
-                                    method, path, params, body, True, timeout_seconds
+                                    method,
+                                    path,
+                                    params,
+                                    body,
+                                    is_retry=True,
+                                    timeout_seconds=timeout_seconds,
+                                    retry_on_http_500=retry_on_http_500,
+                                    retry_on_http_429=retry_on_http_429,
                                 )
                             raise ConnectionException(
                                 "Login failed (password changed?)"
@@ -2008,6 +2148,8 @@ class AristonAPI:
                             params,
                             body,
                             timeout_seconds,
+                            retry_on_http_500=retry_on_http_500,
+                            retry_on_http_429=retry_on_http_429,
                         )
                     case 500 if not retry_on_http_500:
                         raise ConnectionException(response.status)
@@ -2015,15 +2157,24 @@ class AristonAPI:
                         if not is_retry:
                             await asyncio.sleep(5)
                             return await self.__async_request(
-                                method, path, params, body, True, timeout_seconds
+                                method,
+                                path,
+                                params,
+                                body,
+                                is_retry=True,
+                                timeout_seconds=timeout_seconds,
+                                retry_on_http_500=retry_on_http_500,
+                                retry_on_http_429=retry_on_http_429,
                             )
                         raise ConnectionException(response.status)
 
             if time.time() >= self._blocked_until:
                 self._rate_limit_streak = 0
             if response.content_length and response.content_length > 0:
-                json = await response.json()
-                _LOGGER.debug("Response %s", json)
+                json = await _async_read_response_json(
+                    response, "Ariston API response is not JSON"
+                )
+                _log_response_json(json)
                 return json
 
             return None
@@ -2035,6 +2186,7 @@ class AristonAPI:
         timeout_seconds: int = 30,
         *,
         retry_on_http_500: bool = True,
+        retry_on_http_429: bool = True,
     ) -> Any:
         """Async POST request"""
         return await self.__async_request(
@@ -2044,6 +2196,7 @@ class AristonAPI:
             body,
             timeout_seconds=timeout_seconds,
             retry_on_http_500=retry_on_http_500,
+            retry_on_http_429=retry_on_http_429,
         )
 
     async def __async_handle_rate_limit(
@@ -2055,18 +2208,36 @@ class AristonAPI:
         params: Optional[dict[str, Any]],
         body: Any,
         timeout_seconds: int,
+        *,
+        retry_on_http_500: bool,
+        retry_on_http_429: bool,
     ) -> Optional[dict[str, Any]]:
-        """Sleep out the 429 block window, retry once, share the deadline."""
-        content = await response.content.read()
+        """Record the shared deadline and wait to retry if allowed."""
+        try:
+            content = await response.content.read()
+        except (asyncio.TimeoutError, aiohttp.ClientPayloadError):
+            if retry_on_http_429:
+                raise
+            content = b""
         headers = getattr(response, "headers", None)
-        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
+        retry_plan = self._prepare_rate_limit_retry(
+            content, headers, is_retry, retry_on_http_429=retry_on_http_429
+        )
         if retry_plan is not None:
             wait_seconds, epoch = retry_plan
             await asyncio.sleep(wait_seconds)
             if self._claim_rate_limit_retry(epoch):
                 try:
                     return await self.__async_request(
-                        method, path, params, body, True, timeout_seconds, True
+                        method,
+                        path,
+                        params,
+                        body,
+                        is_retry=True,
+                        timeout_seconds=timeout_seconds,
+                        rate_limit_retry=True,
+                        retry_on_http_500=retry_on_http_500,
+                        retry_on_http_429=retry_on_http_429,
                     )
                 finally:
                     self._rate_limit_retry_in_flight = False
