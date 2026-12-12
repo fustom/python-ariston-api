@@ -6,6 +6,8 @@ import logging
 import math
 import re
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, NoReturn, Optional
 from urllib.parse import unquote_plus, urlsplit
 
@@ -58,6 +60,7 @@ _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
 _PROPERTY_FALLBACK_CHUNK_SIZE = 8
 _R2_GETDATA_NO_PLANT_DATA = "R2 GetData returned no plant data (session expired?)"
 _R2_SETDATA_NON_JSON = "R2 SetData returned a non-JSON body (session expired?)"
+_R2_METERING_NON_JSON = "R2 metering returned a non-JSON body (session expired?)"
 _LOG_REDACTION = "[REDACTED]"
 _LOG_FIELD_SEPARATOR = re.compile(r"[^a-z0-9]")
 _PRIVATE_LOG_FIELDS = frozenset(
@@ -186,6 +189,43 @@ def _parse_retry_after_seconds(headers: Any) -> Optional[int]:
     return None
 
 
+def _parse_retry_after_delay(headers: Any, now: float) -> Optional[float]:
+    """Return the Retry-After wait in seconds, given as seconds or as a date.
+
+    RFC 9110 allows both forms. A date that has already passed means no wait.
+    """
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    if raw.isascii() and raw.isdigit():
+        seconds = float(raw)
+        return seconds if math.isfinite(seconds) else None
+    try:
+        retry_at = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        # An asctime date has no zone; HTTP dates are always in GMT.
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, retry_at.timestamp() - now)
+
+
+def _parse_block_delay(content: bytes) -> Optional[float]:
+    """Return the "blocked for N seconds" wait of a 429 body in seconds.
+
+    Unlike _parse_block_seconds, a number too large to use counts as no wait,
+    so adding it to the clock cannot fail.
+    """
+    match = _RATE_LIMIT_RE.search(content)
+    if match is None:
+        return None
+    seconds = float(match.group(1))
+    return seconds if math.isfinite(seconds) else None
+
+
 def _unparsable_cooldown_seconds(streak: int) -> int:
     """Return the cooldown for the n-th 429 in a row without a parsable delay."""
     return min(
@@ -283,6 +323,14 @@ async def _async_read_response_json(
         # Raise outside the handler so the error does not retain the headers.
         pass
     raise ConnectionException(error_message)
+
+
+async def _async_read_rate_limit_body(response: aiohttp.ClientResponse) -> bytes:
+    """Read a 429 body. If the read fails, the headers alone set the wait."""
+    try:
+        return await response.read()
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return b""
 
 
 class AristonAPI:
@@ -1044,7 +1092,7 @@ class AristonAPI:
         return self.__request("GET", path, params, None)
 
     def _check_r2_metering_allowed(self) -> None:
-        """Raise before any R2 metering request that must not be sent.
+        """Raise before an R2 metering request that must not be sent.
 
         The web app has a fixed address, so with another API URL the
         configured credentials would go to Ariston NET instead of the API
@@ -1070,14 +1118,28 @@ class AristonAPI:
     def _r2_rate_limit_exception(
         self, content: bytes, headers: Any
     ) -> ConnectionException:
-        """Start the R2 cooldown after a 429 and return the error to raise."""
+        """Start the R2 cooldown after a 429 and return the error to raise.
+
+        The body and the Retry-After header can each state a wait; the
+        longest one counts. Without either, the wait doubles with each further
+        429 until a metering read is answered. 429s to requests that were
+        already in flight during a cooldown count only once.
+        """
         now = time.time()
-        delay = _parse_block_seconds(content)
-        if delay is None:
-            delay = _parse_retry_after_seconds(headers)
-        if delay is None:
-            self._r2_rate_limit_streak += 1
-            delay = _unparsable_cooldown_seconds(self._r2_rate_limit_streak)
+        stated = [
+            delay
+            for delay in (
+                _parse_block_delay(content),
+                _parse_retry_after_delay(headers, now),
+            )
+            if delay is not None
+        ]
+        if stated:
+            delay = max(1.0, *stated)
+        else:
+            if now >= self._r2_blocked_until:
+                self._r2_rate_limit_streak += 1
+            delay = _unparsable_cooldown_seconds(max(1, self._r2_rate_limit_streak))
         self._r2_blocked_until = max(self._r2_blocked_until, now + delay)
         remaining = self._r2_blocked_until - now
         _LOGGER.warning(
@@ -1095,12 +1157,19 @@ class AristonAPI:
             self.__r2_requests_session.headers["User-Agent"] = ARISTON_R2_USER_AGENT
         return self.__r2_requests_session
 
-    def _r2_login(self) -> None:
-        """Log in to the R2 web app (form + anti-forgery token, cookie session)."""
+    def _r2_login(self, *, metering: bool = False) -> None:
+        """Log in to the R2 web app (form + anti-forgery token, cookie session).
+
+        For metering, each of the two requests first checks that it may go
+        out, and an HTTP 429 starts the web app cooldown. The Nuos setters
+        keep the plain HTTP errors.
+        """
         self.__r2_logged_in = False
+        if metering:
+            self._check_r2_metering_allowed()
         session = self._r2_session()
         login_page = session.get(ARISTON_R2_LOGIN_PAGE)
-        if login_page.status_code == 429:
+        if metering and login_page.status_code == 429:
             raise self._r2_rate_limit_exception(login_page.content, login_page.headers)
         if login_page.status_code != 200:
             raise ConnectionException(
@@ -1113,6 +1182,8 @@ class AristonAPI:
             raise ConnectionException(
                 "R2 login page has no __RequestVerificationToken"
             )
+        if metering:
+            self._check_r2_metering_allowed()
         login = session.post(
             ARISTON_R2_LOGIN_PAGE,
             data={
@@ -1123,7 +1194,7 @@ class AristonAPI:
             },
             allow_redirects=False,
         )
-        if login.status_code == 429:
+        if metering and login.status_code == 429:
             raise self._r2_rate_limit_exception(login.content, login.headers)
         if login.status_code not in (200, 302):
             raise ConnectionException(f"R2 login returned HTTP {login.status_code}")
@@ -1206,41 +1277,48 @@ class AristonAPI:
     def get_metering_data(
         self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
     ) -> dict[str, Any]:
-        """Get the web app's metering data (energy used and produced)."""
+        """Get the web app's metering data (energy used and produced).
+
+        Each request also checks first that it may go out: another call can
+        start a cooldown while this one waits for an answer.
+        """
         self._check_r2_metering_allowed()
         body = {"features": features, "hasCooling": has_cooling}
         if not self.__r2_logged_in:
-            self._r2_login()
+            self._r2_login(metering=True)
         try:
             return self._r2_get_metering_data(gw_id, body)
         except ConnectionException as error:
             if error.args[:1] == (429,):
                 raise
             # Session may have expired; one fresh login, then retry the read.
-            self._r2_login()
+            self._r2_login(metering=True)
             return self._r2_get_metering_data(gw_id, body)
 
     def _r2_get_metering_data(
         self, gw_id: str, body: dict[str, Any]
     ) -> dict[str, Any]:
         """POST the R2 metering request and return its data."""
+        self._check_r2_metering_allowed()
+        # An expired session answers with a redirect to the login page. Following
+        # it would send a request without the check, so the retry logs in instead.
         response = self._r2_session().post(
             ARISTON_R2_METERING_GET_DATA.format(gw_id),
             json=body,
             headers={"X-Requested-With": "XMLHttpRequest"},
             timeout=30,
+            allow_redirects=False,
         )
         if response.status_code == 429:
             raise self._r2_rate_limit_exception(response.content, response.headers)
         if response.status_code != 200:
             raise ConnectionException(response.status_code)
-        self._r2_rate_limit_streak = 0
+        if time.time() >= self._r2_blocked_until:
+            self._r2_rate_limit_streak = 0
         try:
             payload = response.json()
         except ValueError as err:
-            raise ConnectionException(
-                "R2 metering returned a non-JSON body (session expired?)"
-            ) from err
+            raise ConnectionException(_R2_METERING_NON_JSON) from err
         return self._r2_metering_data(payload)
 
     @staticmethod
@@ -1693,17 +1771,24 @@ class AristonAPI:
             },
         }
 
-    async def _async_r2_login(self) -> None:
-        """Log in to the R2 web app (form + anti-forgery token, cookie session)."""
+    async def _async_r2_login(self, *, metering: bool = False) -> None:
+        """Log in to the R2 web app (form + anti-forgery token, cookie session).
+
+        For metering, each of the two requests first checks that it may go
+        out, and an HTTP 429 starts the web app cooldown. The Nuos setters
+        keep the plain HTTP errors.
+        """
         self.__r2_logged_in = False
+        if metering:
+            self._check_r2_metering_allowed()
         async with aiohttp.ClientSession(
             cookie_jar=self._r2_cookies(),
             headers={"User-Agent": ARISTON_R2_USER_AGENT},
         ) as session:
             async with session.get(ARISTON_R2_LOGIN_PAGE) as response:
-                if response.status == 429:
+                if metering and response.status == 429:
                     raise self._r2_rate_limit_exception(
-                        await response.read(), response.headers
+                        await _async_read_rate_limit_body(response), response.headers
                     )
                 html = await response.text()
                 if response.status != 200:
@@ -1719,6 +1804,8 @@ class AristonAPI:
                     )
                 verification_token = match.group(1)
 
+            if metering:
+                self._check_r2_metering_allowed()
             async with session.post(
                 ARISTON_R2_LOGIN_PAGE,
                 data={
@@ -1729,9 +1816,9 @@ class AristonAPI:
                 },
                 allow_redirects=False,
             ) as response:
-                if response.status == 429:
+                if metering and response.status == 429:
                     raise self._r2_rate_limit_exception(
-                        await response.read(), response.headers
+                        await _async_read_rate_limit_body(response), response.headers
                     )
                 if response.status not in (200, 302):
                     raise ConnectionException(
@@ -1831,24 +1918,29 @@ class AristonAPI:
     async def async_get_metering_data(
         self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
     ) -> dict[str, Any]:
-        """Async get the web app's metering data (energy used and produced)."""
+        """Async get the web app's metering data (energy used and produced).
+
+        Each request also checks first that it may go out: another call can
+        start a cooldown while this one waits for an answer.
+        """
         self._check_r2_metering_allowed()
         body = {"features": features, "hasCooling": has_cooling}
         if not self.__r2_logged_in:
-            await self._async_r2_login()
+            await self._async_r2_login(metering=True)
         try:
             return await self._async_r2_get_metering_data(gw_id, body)
         except ConnectionException as error:
             if error.args[:1] == (429,):
                 raise
             # Session may have expired; one fresh login, then retry the read.
-            await self._async_r2_login()
+            await self._async_r2_login(metering=True)
             return await self._async_r2_get_metering_data(gw_id, body)
 
     async def _async_r2_get_metering_data(
         self, gw_id: str, body: dict[str, Any]
     ) -> dict[str, Any]:
         """Async POST the R2 metering request and return its data."""
+        self._check_r2_metering_allowed()
         async with aiohttp.ClientSession(
             cookie_jar=self._r2_cookies(),
             headers={
@@ -1857,22 +1949,28 @@ class AristonAPI:
             },
             timeout=aiohttp.ClientTimeout(total=30),
         ) as session:
+            # An expired session answers with a redirect to the login page.
+            # Following it would send a request without the check, so the
+            # retry logs in instead.
             async with session.post(
-                ARISTON_R2_METERING_GET_DATA.format(gw_id), json=body
+                ARISTON_R2_METERING_GET_DATA.format(gw_id),
+                json=body,
+                allow_redirects=False,
             ) as response:
                 if response.status == 429:
                     raise self._r2_rate_limit_exception(
-                        await response.read(), response.headers
+                        await _async_read_rate_limit_body(response), response.headers
                     )
                 if response.status != 200:
                     raise ConnectionException(response.status)
-                self._r2_rate_limit_streak = 0
+                if time.time() >= self._r2_blocked_until:
+                    self._r2_rate_limit_streak = 0
                 try:
-                    payload = await response.json()
-                except (aiohttp.ContentTypeError, ValueError) as err:
-                    raise ConnectionException(
-                        "R2 metering returned a non-JSON body (session expired?)"
-                    ) from err
+                    payload = await _async_read_response_json(
+                        response, _R2_METERING_NON_JSON
+                    )
+                except ValueError as err:
+                    raise ConnectionException(_R2_METERING_NON_JSON) from err
         return self._r2_metering_data(payload)
 
     async def async_set_bsb_mode(self, gw_id: str, value: BsbOperativeMode) -> None:
