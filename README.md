@@ -138,3 +138,23 @@ Async
 ```python3
 await device.async_update_energy()
 ```
+### Get energy produced (GALEVO heat pumps)
+The Ariston NET web app reports the energy a heat pump produced. These calls log in to the web app with the same username and password. The web app has a fixed address, so they only work with the default API URL and raise `ConnectionException` for any other. After an HTTP 429 from the web app they raise `ConnectionException(429, ...)`, with the wait in seconds in `retry_after`, until that wait is over. The wait is the longest one the response states, in its body or in `Retry-After` (seconds or an HTTP date). Without one, it starts at 60 seconds and doubles with each later 429, up to 600, until the web app answers a metering read. Calls already in progress also check the wait before each further request.
+
+Sync
+```python3
+device.update_metering()
+```
+Async
+```python3
+await device.async_update_metering()
+```
+Then read a total in kWh, for example the heat produced for space heating yesterday:
+```python3
+from ariston.const import MeteringPeriod, MeteringSeries, MeteringTab
+
+device.get_metering_total(
+    MeteringTab.PRODUCED_ENERGY, MeteringSeries.HEATING, MeteringPeriod.PREVIOUS_DAY
+)
+```
+Day periods are made of two-hour bins that fill in after each bin ends. Month and year periods only count days that have ended.

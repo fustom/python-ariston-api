@@ -61,16 +61,37 @@ class _FakeSession:
         return _FakeAsyncCtx(self._response)
 
 
+class _FakeLoginSession(_FakeSession):
+    """Answers the login page GET and the login form POST separately."""
+
+    def __init__(self, page: Any, form: Any) -> None:
+        super().__init__(form)
+        self._page = page
+
+    def get(self, *args: Any, **kwargs: Any) -> _FakeAsyncCtx:
+        return _FakeAsyncCtx(self._page)
+
+
 class _FakeResponse:
     def __init__(
         self,
         status: int,
         json_err: Exception | None = None,
         json_data: Any = None,
+        text: str = "",
+        headers: Any = None,
     ) -> None:
         self.status = status
         self._json_err = json_err
         self._json_data = json_data
+        self._text = text
+        self.headers = headers or {}
+
+    async def text(self) -> str:
+        return self._text
+
+    async def read(self) -> bytes:
+        return self._text.encode()
 
     async def json(self) -> Any:
         if self._json_err is not None:
@@ -103,9 +124,12 @@ class _FakeRequestsResponse:
         status_code: int = 200,
         text: str = "",
         json_data: Any = None,
+        headers: Any = None,
     ) -> None:
         self.status_code = status_code
         self.text = text
+        self.content = text.encode()
+        self.headers = headers or {}
         self.ok = status_code < 400
         self._json_data = json_data
 
@@ -238,6 +262,37 @@ class NuosGreenR2Tests(unittest.TestCase):
         self.assertEqual(api._async_r2_login.await_count, 2)
         self.assertEqual(api._async_r2_get_slp_plant_data.await_count, 2)
 
+    def test_r2_login_http_429_keeps_the_plain_error(self) -> None:
+        """A web app 429 on a Nuos login is not the metering cooldown."""
+        limited = _FakeResponse(429, headers={"Retry-After": "600"})
+        page = _FakeResponse(200, text=_LOGIN_HTML)
+        for step, fake, message in (
+            (
+                "login page",
+                _FakeLoginSession(limited, limited),
+                "R2 login page returned HTTP 429",
+            ),
+            (
+                "login form",
+                _FakeLoginSession(page, limited),
+                "R2 login returned HTTP 429",
+            ),
+        ):
+            with self.subTest(step):
+                api = AristonAPI("user", "pass")
+                with patch(
+                    "ariston.ariston_api.aiohttp.ClientSession", lambda *a, **kw: fake
+                ):
+                    with self.assertRaises(ConnectionException) as error:
+                        asyncio.run(
+                            api.async_set_nuos_mode_via_r2(
+                                "GW", NuosSplitOperativeMode.GREEN
+                            )
+                        )
+                self.assertEqual(error.exception.args, (message,))
+                self.assertIsNone(error.exception.retry_after)
+                self.assertEqual(api._r2_blocked_until, 0.0)
+
     def test_r2_setdata_success_false_raises(self) -> None:
         """A 200 body with success:false is a failed write, not a success."""
         api = AristonAPI("user", "pass")
@@ -345,6 +400,35 @@ class NuosGreenR2Tests(unittest.TestCase):
 
         self.assertEqual(api._r2_login.call_count, 2)
         self.assertEqual(api._r2_get_slp_plant_data.call_count, 2)
+
+    def test_sync_r2_login_http_429_keeps_the_plain_error(self) -> None:
+        """Sync twin: a web app 429 on a Nuos login is not the metering cooldown."""
+        retry_after = {"Retry-After": "600"}
+        for step, responses, message in (
+            (
+                "login page",
+                [_FakeRequestsResponse(429, headers=retry_after)],
+                "R2 login page returned HTTP 429",
+            ),
+            (
+                "login form",
+                [
+                    _FakeRequestsResponse(200, text=_LOGIN_HTML),
+                    _FakeRequestsResponse(429, headers=retry_after),
+                ],
+                "R2 login returned HTTP 429",
+            ),
+        ):
+            with self.subTest(step):
+                api = AristonAPI("user", "pass")
+                session = _FakeRequestsSession()
+                session.queue(*responses)
+                with patch("ariston.ariston_api.requests.Session", lambda: session):
+                    with self.assertRaises(ConnectionException) as error:
+                        api.set_nuos_mode_via_r2("GW", NuosSplitOperativeMode.GREEN)
+                self.assertEqual(error.exception.args, (message,))
+                self.assertIsNone(error.exception.retry_after)
+                self.assertEqual(api._r2_blocked_until, 0.0)
 
     def test_sync_green_write_routes_through_r2(self) -> None:
         """Device sync setter: GREEN must not hit the api/v2 direct route."""

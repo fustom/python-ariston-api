@@ -170,6 +170,37 @@ class AristonGalevoDeviceTests(unittest.TestCase):
         device._update_state()
         self.assertFalse(device.custom_features[DeviceProperties.DHW_TIMEPROG_COMFORT_TEMP])
 
+    def test_update_state_sets_has_cooling_from_the_plant_mode_options(self):
+        cases = {
+            "all modes": ([mode.value for mode in PlantMode], True),
+            "cooling only": ([PlantMode.COOLING_ONLY.value], True),
+            "no cooling mode": (
+                [PlantMode.SUMMER.value, PlantMode.WINTER.value, PlantMode.OFF.value],
+                False,
+            ),
+        }
+        for name, (options, has_cooling) in cases.items():
+            with self.subTest(name):
+                device = self.make_device()
+                self.plant_mode_item(device)[PropertyType.OPTIONS] = options
+                device._update_state()
+                self.assertIs(
+                    device.custom_features[CustomDeviceFeatures.HAS_COOLING],
+                    has_cooling,
+                )
+
+        device = self.make_device()
+        device.data["items"].remove(self.plant_mode_item(device))
+        device._update_state()
+        self.assertNotIn(CustomDeviceFeatures.HAS_COOLING, device.custom_features)
+
+    def plant_mode_item(self, device):
+        return next(
+            item
+            for item in device.data["items"]
+            if item["id"] == DeviceProperties.PLANT_MODE
+        )
+
     def make_device(self, metric=True):
         api = Mock()
         device = AristonGalevoDevice(

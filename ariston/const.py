@@ -16,6 +16,10 @@ ARISTON_R2_SLP_GET_DATA: Final[str] = (
     + "/R2/PlantHomeSlp/GetData/{0}?fetchSettings=true&fetchTimeProg=true"
 )
 ARISTON_R2_SLP_SET_DATA: Final[str] = ARISTON_R2_BASE_URL + "/R2/PlantHomeSlp/SetData/{0}"
+# The energy a heat pump produced is only reported by the web app's metering page.
+ARISTON_R2_METERING_GET_DATA: Final[str] = (
+    ARISTON_R2_BASE_URL + "/R2/PlantMetering/GetData/{0}"
+)
 ARISTON_R2_USER_AGENT: Final[str] = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0 Safari/537.36"
@@ -330,6 +334,35 @@ class ConsumptionTimeInterval(Enum):
     LAST_YEAR = 4
 
 
+@unique
+class MeteringTab(StrEnum):
+    """Web app metering tab"""
+
+    CONSUMED_ELECTRICITY = "ConsumedElectricity"
+    PRODUCED_ENERGY = "ProducedEnergy"
+
+
+@unique
+class MeteringSeries(StrEnum):
+    """Web app metering series"""
+
+    HEATING = "Heating"
+    DHW = "Dhw"
+    COOLING = "Cooling"
+
+
+@unique
+class MeteringPeriod(StrEnum):
+    """Web app metering period"""
+
+    CURRENT_DAY = "CurrentDay"
+    PREVIOUS_DAY = "PreviousDay"
+    CURRENT_MONTH = "CurrentMonth"
+    PREVIOUS_MONTH = "PreviousMonth"
+    CURRENT_YEAR = "CurrentYear"
+    PREVIOUS_YEAR = "PreviousYear"
+
+
 class DeviceAttribute:
     """Constants for device attributes"""
 
@@ -391,6 +424,7 @@ class ZoneAttribute:
 class CustomDeviceFeatures:
     """Constants for custom device features"""
 
+    HAS_COOLING: Final[str] = "hasCooling"
     HAS_DHW: Final[str] = "hasDhw"
     HAS_OUTSIDE_TEMP: Final[str] = "hasOutsideTemp"
 
