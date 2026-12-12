@@ -5,7 +5,7 @@ import asyncio
 
 import logging
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Optional
 
 from .ariston_api import AristonAPI, ConnectionException
@@ -32,6 +32,29 @@ from .device import AristonDevice
 _LOGGER = logging.getLogger(__name__)
 _MENU_ITEM_UNAVAILABLE_VALUES = frozenset({3276.0, 3276.7, -3276.8, -3277.0})
 _CH_RETURN_TEMP_UNAVAILABLE_VALUES = _MENU_ITEM_UNAVAILABLE_VALUES | {0.0}
+
+
+def _days_in_previous_month(day: date) -> int:
+    """Return the number of days in the month before the one holding day."""
+    return (day.replace(day=1) - timedelta(days=1)).day
+
+
+def _last_month_days(length: int) -> int:
+    """Return how many values of a LAST_MONTH sequence belong to last month.
+
+    The sequence holds one value per day from the 1st of last month up to
+    yesterday, in the plant's time zone. Near midnight the plant's date can
+    differ from the host's by a day, so use the neighbouring date whose
+    layout matches the sequence's length; the lengths of three consecutive
+    days always differ.
+    """
+    today = date.today()
+    for offset in (0, 1, -1):
+        day = today + timedelta(days=offset)
+        days_in_last_month = _days_in_previous_month(day)
+        if length == days_in_last_month + day.day - 1:
+            return days_in_last_month
+    return _days_in_previous_month(today)
 
 
 class AristonGalevoDevice(AristonDevice):
@@ -1213,24 +1236,50 @@ class AristonGalevoDevice(AristonDevice):
 
     def _calc_energy_account(self) -> dict[str, Any]:
         """Calculate the energy account"""
-        calculated_heating_energy = 0
-        calculated_cooling_energy = 0
-
-        for sequence in self.consumptions_sequences:
-            if sequence["p"] == ConsumptionTimeInterval.LAST_MONTH.value:
-                if sequence["k"] == ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY.value:
-                    calculated_cooling_energy = sum(sequence["v"])
-
-                elif (
-                    sequence["k"] == ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value
-                ):
-                    calculated_heating_energy = sum(sequence["v"])
-
         return {
             "LastMonth": [
-                {"elect": calculated_heating_energy, "cool": calculated_cooling_energy}
+                {
+                    "elect": self._calc_last_month_energy(
+                        ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY
+                    ),
+                    "cool": self._calc_last_month_energy(
+                        ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY
+                    ),
+                }
             ]
         }
+
+    def _calc_last_month_energy(self, consumption_type: ConsumptionType) -> float:
+        """Calculate last month's energy of one consumption type.
+
+        The LAST_YEAR sequence holds one value per month, from January of
+        last year up to last month, in the plant's time zone: its last value
+        is last month's total. Without it, add up last month's days from the
+        LAST_MONTH daily sequence.
+        """
+        monthly = self._consumption_values(
+            consumption_type, ConsumptionTimeInterval.LAST_YEAR
+        )
+        if monthly and monthly[-1] is not None:
+            return monthly[-1]
+        daily = self._consumption_values(
+            consumption_type, ConsumptionTimeInterval.LAST_MONTH
+        )
+        return sum(daily[: _last_month_days(len(daily))])
+
+    def _consumption_values(
+        self,
+        consumption_type: ConsumptionType,
+        time_interval: ConsumptionTimeInterval,
+    ) -> list[Any]:
+        """Return the values of a consumption sequence, or [] without one."""
+        for sequence in self.consumptions_sequences:
+            if (
+                sequence["k"] == consumption_type.value
+                and sequence["p"] == time_interval.value
+            ):
+                return sequence["v"] or []
+        return []
 
     def update_energy(self) -> None:
         """Update the device energy settings from the cloud"""
