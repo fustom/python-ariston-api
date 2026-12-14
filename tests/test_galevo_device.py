@@ -451,6 +451,81 @@ class AristonGalevoDeviceTests(unittest.TestCase):
         asyncio.run(refresh_without_features())
         async_no_features.api.async_get_features_for_device.assert_awaited_once_with("gw-1")
 
+    # Plants list only the modes they offer, so option values can have gaps.
+    OPTION_SETTER_CASES = (
+        (
+            "set_water_heater_operation_mode",
+            "water_heater_current_mode_text",
+            DeviceProperties.DHW_MODE,
+            [0, 1, 2],
+            ["Disabled", "Time Based", "Always active"],
+            "Always active",
+            2,
+        ),
+        (
+            "set_water_heater_operation_mode",
+            "water_heater_current_mode_text",
+            DeviceProperties.DHW_MODE,
+            [0, 1, 2, 5],
+            ["Disabled", "Time Based", "Always active", "Green"],
+            "Green",
+            5,
+        ),
+        (
+            "set_hybrid_mode",
+            "hybrid_mode",
+            DeviceProperties.HYBRID_MODE,
+            [0, 2, 3],
+            ["Auto", "Only HP", "Emergency only boiler"],
+            "Only HP",
+            2,
+        ),
+        (
+            "set_buffer_control_mode",
+            "buffer_control_mode",
+            DeviceProperties.BUFFER_CONTROL_MODE,
+            [0, 2],
+            ["Disabled", "Always active"],
+            "Always active",
+            2,
+        ),
+    )
+
+    def make_device_with_options(self, item_id, options, opt_texts):
+        device = self.make_device()
+        item = next(row for row in device.data["items"] if row["id"] == item_id)
+        item[PropertyType.VALUE] = options[0]
+        item[PropertyType.OPTIONS] = options
+        item[PropertyType.OPT_TEXTS] = opt_texts
+        return device
+
+    def test_option_setters_send_option_value_not_text_position(self):
+        for case in self.OPTION_SETTER_CASES:
+            setter, getter, item_id, options, opt_texts, text, value = case
+            with self.subTest(setter=setter, options=options):
+                device = self.make_device_with_options(item_id, options, opt_texts)
+
+                getattr(device, setter)(text)
+
+                device.api.set_property.assert_called_once_with(
+                    "gw-1", 0, device.features, item_id, value, options[0], "si"
+                )
+                self.assertEqual(getattr(device, getter), text)
+
+    def test_async_option_setters_send_option_value_not_text_position(self):
+        for case in self.OPTION_SETTER_CASES:
+            setter, getter, item_id, options, opt_texts, text, value = case
+            with self.subTest(setter=f"async_{setter}", options=options):
+                device = self.make_device_with_options(item_id, options, opt_texts)
+                device.api.async_set_property = AsyncMock()
+
+                asyncio.run(getattr(device, f"async_{setter}")(text))
+
+                device.api.async_set_property.assert_awaited_once_with(
+                    "gw-1", 0, device.features, item_id, value, options[0], "si"
+                )
+                self.assertEqual(getattr(device, getter), text)
+
     def test_menu_http_500_and_550_preserve_previous_items_and_refresh_state(self):
         for status in (500, 550):
             with self.subTest(status=status):
@@ -699,6 +774,104 @@ class AristonGalevoDeviceTests(unittest.TestCase):
         device.api.async_get_energy_account.return_value = {"LastMonth": []}
         asyncio.run(device.async_update_energy())
         self.assertEqual(device.energy_account, {"LastMonth": [{"elect": 3, "cool": 7}]})
+
+    def test_calculated_energy_account_sums_only_last_month_days(self):
+        device = self.make_device()
+        cases = [
+            (date(2026, 12, 5), 30),  # 30 November days, then 1-4 December
+            (date(2027, 3, 10), 28),  # 28 February days, then 1-9 March
+            (date(2027, 1, 3), 31),  # 31 December days, then 1-2 January
+            (date(2026, 12, 1), 30),  # 30 November days only
+        ]
+        for today, days_in_last_month in cases:
+            elapsed_days_this_month = today.day - 1
+            device.consumptions_sequences = [
+                {
+                    "k": ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value,
+                    "p": ConsumptionTimeInterval.LAST_MONTH.value,
+                    "v": [2] * days_in_last_month + [50] * elapsed_days_this_month,
+                },
+                {
+                    "k": ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY.value,
+                    "p": ConsumptionTimeInterval.LAST_MONTH.value,
+                    "v": [1] * days_in_last_month + [50] * elapsed_days_this_month,
+                },
+            ]
+            with (
+                self.subTest(today=today),
+                patch("ariston.galevo_device.date", wraps=date) as mock_date,
+            ):
+                mock_date.today.return_value = today
+                self.assertEqual(
+                    device._calc_energy_account(),
+                    {"LastMonth": [{"elect": 2 * days_in_last_month, "cool": days_in_last_month}]},
+                )
+
+    def test_calculated_energy_account_prefers_last_month_from_monthly_sequence(self):
+        device = self.make_device()
+        heating, cooling = (
+            ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value,
+            ConsumptionType.CENTRAL_COOLING_TOTAL_ENERGY.value,
+        )
+        monthly = ConsumptionTimeInterval.LAST_YEAR.value
+        daily = ConsumptionTimeInterval.LAST_MONTH.value
+        device.consumptions_sequences = [
+            # January of last year up to last month: 23 values in December.
+            {"k": heating, "p": monthly, "v": [0.0] * 22 + [403.5]},
+            {"k": cooling, "p": monthly, "v": [0.0] * 18 + [70.1, 115.5, 12.5, 0.0, 0.0]},
+            {"k": heating, "p": daily, "v": [2] * 34},
+            {"k": cooling, "p": daily, "v": [1] * 34},
+        ]
+        self.assertEqual(
+            device._calc_energy_account(),
+            {"LastMonth": [{"elect": 403.5, "cool": 0.0}]},
+        )
+
+        # Without a last monthly value, the daily sequence is used.
+        device.consumptions_sequences[0]["v"][-1] = None
+        device.consumptions_sequences[1]["v"] = []
+        with patch("ariston.galevo_device.date", wraps=date) as mock_date:
+            mock_date.today.return_value = date(2026, 12, 5)
+            self.assertEqual(
+                device._calc_energy_account(),
+                {"LastMonth": [{"elect": 60, "cool": 30}]},
+            )
+
+            # A sequence whose values are null counts as missing.
+            device.consumptions_sequences[0]["v"] = None
+            device.consumptions_sequences[3]["v"] = None
+            self.assertEqual(
+                device._calc_energy_account(),
+                {"LastMonth": [{"elect": 60, "cool": 0}]},
+            )
+
+    def test_calculated_energy_account_counts_last_month_in_the_plant_date(self):
+        device = self.make_device()
+        cases = [
+            # Host still on 31 March while the plant is on 1 April: all of March.
+            (date(2027, 3, 31), 31, 0, 31),
+            # Host already on 1 April while the plant is on 31 March.
+            (date(2027, 4, 1), 28, 30, 28),
+            # A length that fits no neighbouring date: the host's date decides.
+            (date(2026, 12, 5), 2, 0, 2),
+        ]
+        for today, last_month_days, this_month_days, expected in cases:
+            device.consumptions_sequences = [
+                {
+                    "k": ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.value,
+                    "p": ConsumptionTimeInterval.LAST_MONTH.value,
+                    "v": [1] * last_month_days + [50] * this_month_days,
+                },
+            ]
+            with (
+                self.subTest(today=today),
+                patch("ariston.galevo_device.date", wraps=date) as mock_date,
+            ):
+                mock_date.today.return_value = today
+                self.assertEqual(
+                    device._calc_energy_account(),
+                    {"LastMonth": [{"elect": expected, "cool": 0}]},
+                )
 
     def test_heat_pump_menu_items_availability_getters_and_error_handling(self):
         device = self.make_device()
