@@ -304,6 +304,9 @@ class AristonAPI:
         # Gateway -> time of the next probe of the combined menu request.
         self._hybrid_menu_grouped_mode: dict[str, float] = {}
         # Gateway -> combined query to probe while the grouped mode is active.
+        # Gateways whose last probe has not been followed by a successful
+        # grouped poll yet. They are not probed again until one succeeds.
+        self._hybrid_menu_probe_pending: set[str] = set()
         self._hybrid_menu_combined_queries: dict[str, str] = {}
         self._hybrid_menu_items_expires_at: dict[str, float] = {}
         # Sync (requests) R2 web-app session; created lazily on first use.
@@ -572,11 +575,12 @@ class AristonAPI:
         A server error on the combined request can be transient. Without a probe,
         one such error would multiply the menu requests of every later poll.
 
-        The next period starts here, before the probe is sent, and the grouped
-        queries stay cached. So a probe that fails in any way (HTTP error,
-        rate limit, timeout) leaves the working grouped queries in use.
+        The grouped queries stay cached during the probe, so a probe that fails
+        in any way (HTTP error, rate limit, timeout) leaves them in use. A probe
+        is never followed directly by another probe: a poll with the grouped
+        queries must succeed first, whatever the time between two polls is.
         """
-        if not include_hybrid_items:
+        if not include_hybrid_items or gw_id in self._hybrid_menu_probe_pending:
             return None
         grouped_until = self._hybrid_menu_grouped_mode.get(gw_id)
         if grouped_until is None or time.time() < grouped_until:
@@ -584,16 +588,27 @@ class AristonAPI:
         combined_query = self._hybrid_menu_combined_queries.get(gw_id)
         if combined_query is None or gw_id not in self._hybrid_menu_items:
             return None
-        self._hybrid_menu_grouped_mode[gw_id] = (
-            time.time() + _GROUPED_MENU_MODE_TTL_SECONDS
-        )
+        self._hybrid_menu_probe_pending.add(gw_id)
         return combined_query
 
     def _end_grouped_menu_mode(self, gw_id: str, combined_query: str) -> None:
         """Use the combined menu request again after a successful probe."""
+        self._hybrid_menu_probe_pending.discard(gw_id)
         self._hybrid_menu_grouped_mode.pop(gw_id, None)
         self._hybrid_menu_combined_queries.pop(gw_id, None)
         self._hybrid_menu_items[gw_id] = (combined_query,)
+
+    def _note_grouped_menu_poll(self, gw_id: str) -> None:
+        """Start the next grouped mode period after a probe that did not end it.
+
+        Called when a poll with the grouped queries succeeded. The period is
+        counted from this poll, so the next probe is at least one period away.
+        """
+        if gw_id in self._hybrid_menu_probe_pending:
+            self._hybrid_menu_probe_pending.discard(gw_id)
+            self._hybrid_menu_grouped_mode[gw_id] = (
+                time.time() + _GROUPED_MENU_MODE_TTL_SECONDS
+            )
 
     def _handle_cached_menu_error(
         self, gw_id: str, error: ConnectionException
@@ -642,6 +657,7 @@ class AristonAPI:
         if gw_id in self._hybrid_menu_grouped_mode:
             self._hybrid_menu_items[gw_id] = tuple(dict.fromkeys(working_queries))
             self._hybrid_menu_combined_queries[gw_id] = combined_query
+            self._note_grouped_menu_poll(gw_id)
         else:
             self._hybrid_menu_items[gw_id] = (combined_query,)
             self._hybrid_menu_combined_queries.pop(gw_id, None)
@@ -675,6 +691,7 @@ class AristonAPI:
                         cached_items.extend(part)
             except ConnectionException as error:
                 self._handle_cached_menu_failure(gw_id, error)
+            self._note_grouped_menu_poll(gw_id)
             return cached_items
 
         core_query = MenuItemNames.core_values()
@@ -1472,6 +1489,7 @@ class AristonAPI:
                         cached_items.extend(part)
             except ConnectionException as error:
                 self._handle_cached_menu_failure(gw_id, error)
+            self._note_grouped_menu_poll(gw_id)
             return cached_items
 
         core_query = MenuItemNames.core_values()

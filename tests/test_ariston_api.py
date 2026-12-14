@@ -857,6 +857,84 @@ class AristonAPIRequestTests(unittest.TestCase):
                         api._hybrid_menu_grouped_mode["gw-1"], time.time()
                     )
 
+    def test_failed_combined_probe_is_followed_by_a_grouped_poll(self):
+        # With 30 minutes or more between two polls, every poll is already due
+        # for a probe by the clock alone. A persistent 504 on the combined
+        # request must still leave every second poll to the grouped queries.
+        groups = ["123,125,115", "349,348", "337,340,341", "127"]
+        combined_query = "124,119," + ",".join(groups)
+        grouped = ["124,119", *groups]
+        expected_ids = [int(item_id) for item_id in combined_query.split(",")]
+
+        for is_async in (False, True):
+            for minutes_between_polls in (30, 45, 180):
+                with self.subTest(
+                    is_async=is_async, minutes_between_polls=minutes_between_polls
+                ):
+                    api = AristonAPI(
+                        "user", "password", api_url="https://example.test/api/"
+                    )
+                    requests = []
+                    combined_status = None
+                    now = 1_000_000.0
+
+                    def handle(path):
+                        requested = path.split("menuItems=", 1)[1]
+                        requests.append(requested)
+                        if requested == combined_query and combined_status:
+                            raise ConnectionException(combined_status)
+                        return [
+                            {"id": int(item_id)} for item_id in requested.split(",")
+                        ]
+
+                    async def async_handle(path, *, retry_on_http_500=True):
+                        return handle(path)
+
+                    def poll():
+                        requests.clear()
+                        try:
+                            if is_async:
+                                result = asyncio.run(
+                                    api.async_get_menu_items(
+                                        "gw-1", include_hybrid_items=True
+                                    )
+                                )
+                            else:
+                                result = api.get_menu_items(
+                                    "gw-1", include_hybrid_items=True
+                                )
+                        except ConnectionException as error:
+                            result = error
+                        return list(requests), result
+
+                    with patch.object(api, "_get", side_effect=handle), patch.object(
+                        api, "_async_get", new=AsyncMock(side_effect=async_handle)
+                    ), patch(
+                        "ariston.ariston_api.time.time", side_effect=lambda: now
+                    ):
+                        poll()  # discovery
+                        combined_status = 500
+                        poll()  # combined request fails: grouped mode starts
+                        combined_status = 504
+                        polls = []
+                        for _ in range(6):
+                            now += minutes_between_polls * 60
+                            polls.append(poll())
+
+                    # The first poll after the failure is the grouped discovery.
+                    self.assertEqual(polls[0][0], grouped)
+                    for index, (sent, result) in enumerate(polls[1:], start=1):
+                        if index % 2:
+                            self.assertEqual(sent, [combined_query], index)
+                            self.assertIsInstance(result, ConnectionException)
+                            self.assertEqual(result.args[0], 504)
+                        else:
+                            self.assertEqual(sent, grouped, index)
+                            self.assertEqual(
+                                [item["id"] for item in result], expected_ids
+                            )
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], tuple(grouped))
+
     def test_empty_combined_probe_keeps_the_working_grouped_queries(self):
         for is_async in (False, True):
             with self.subTest(is_async=is_async):
