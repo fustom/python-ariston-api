@@ -53,6 +53,9 @@ _RATE_LIMIT_WAIT_LOG = "Rate limited (429) for %s seconds; waiting it out"
 _UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
 _UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
 _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
+# How long one request per menu-item group replaces the combined request after
+# the combined request failed. After this time the combined request is probed again.
+_GROUPED_MENU_MODE_TTL_SECONDS = 1800
 _PROPERTY_FALLBACK_CHUNK_SIZE = 8
 _R2_GETDATA_NO_PLANT_DATA = "R2 GetData returned no plant data (session expired?)"
 _R2_SETDATA_NON_JSON = "R2 SetData returned a non-JSON body (session expired?)"
@@ -298,7 +301,13 @@ class AristonAPI:
         self._rate_limit_retry_in_flight = False
         # Cached menu item query strings per gateway once hybrid discovery succeeds.
         self._hybrid_menu_items: dict[str, tuple[str, ...]] = {}
-        self._hybrid_menu_grouped_mode: set[str] = set()
+        # Gateway -> time of the next probe of the combined menu request.
+        self._hybrid_menu_grouped_mode: dict[str, float] = {}
+        # Gateway -> combined query to probe while the grouped mode is active.
+        # Gateways whose last probe has not been followed by a successful
+        # grouped poll yet. They are not probed again until one succeeds.
+        self._hybrid_menu_probe_pending: set[str] = set()
+        self._hybrid_menu_combined_queries: dict[str, str] = {}
         self._hybrid_menu_items_expires_at: dict[str, float] = {}
         # Sync (requests) R2 web-app session; created lazily on first use.
         self.__r2_requests_session: Optional[requests.Session] = None
@@ -558,17 +567,62 @@ class AristonAPI:
             return None
         return self._hybrid_menu_items.get(gw_id)
 
+    def _grouped_menu_probe_query(
+        self, gw_id: str, include_hybrid_items: bool
+    ) -> Optional[str]:
+        """Return the combined query to probe when the grouped mode period is over.
+
+        A server error on the combined request can be transient. Without a probe,
+        one such error would multiply the menu requests of every later poll.
+
+        The grouped queries stay cached during the probe, so a probe that fails
+        in any way (HTTP error, rate limit, timeout) leaves them in use. A probe
+        is never followed directly by another probe: a poll with the grouped
+        queries must succeed first, whatever the time between two polls is.
+        """
+        if not include_hybrid_items or gw_id in self._hybrid_menu_probe_pending:
+            return None
+        grouped_until = self._hybrid_menu_grouped_mode.get(gw_id)
+        if grouped_until is None or time.time() < grouped_until:
+            return None
+        combined_query = self._hybrid_menu_combined_queries.get(gw_id)
+        if combined_query is None or gw_id not in self._hybrid_menu_items:
+            return None
+        self._hybrid_menu_probe_pending.add(gw_id)
+        return combined_query
+
+    def _end_grouped_menu_mode(self, gw_id: str, combined_query: str) -> None:
+        """Use the combined menu request again after a successful probe."""
+        self._hybrid_menu_probe_pending.discard(gw_id)
+        self._hybrid_menu_grouped_mode.pop(gw_id, None)
+        self._hybrid_menu_combined_queries.pop(gw_id, None)
+        self._hybrid_menu_items[gw_id] = (combined_query,)
+
+    def _note_grouped_menu_poll(self, gw_id: str) -> None:
+        """Start the next grouped mode period after a probe that did not end it.
+
+        Called when a poll with the grouped queries succeeded. The period is
+        counted from this poll, so the next probe is at least one period away.
+        """
+        if gw_id in self._hybrid_menu_probe_pending:
+            self._hybrid_menu_probe_pending.discard(gw_id)
+            self._hybrid_menu_grouped_mode[gw_id] = (
+                time.time() + _GROUPED_MENU_MODE_TTL_SECONDS
+            )
+
     def _handle_cached_menu_error(
         self, gw_id: str, error: ConnectionException
     ) -> None:
-        """Invalidate cached menu queries on 500/550 and lock grouped mode if needed."""
+        """Invalidate cached menu queries on 500/550 and start grouped mode if needed."""
         status = error.args[0] if error.args else None
         if status not in (500, 550):
             raise error
         cached = self._hybrid_menu_items.pop(gw_id, None)
         self._hybrid_menu_items_expires_at.pop(gw_id, None)
         if cached is not None and len(cached) == 1:
-            self._hybrid_menu_grouped_mode.add(gw_id)
+            self._hybrid_menu_grouped_mode[gw_id] = (
+                time.time() + _GROUPED_MENU_MODE_TTL_SECONDS
+            )
 
     def _handle_cached_menu_failure(
         self, gw_id: str, error: ConnectionException
@@ -599,12 +653,14 @@ class AristonAPI:
         incomplete: bool,
     ) -> None:
         """Persist menu queries and set TTL when any item had a transient 500."""
+        combined_query = self._build_hybrid_menu_query(core_items, discovered_ids)
         if gw_id in self._hybrid_menu_grouped_mode:
             self._hybrid_menu_items[gw_id] = tuple(dict.fromkeys(working_queries))
+            self._hybrid_menu_combined_queries[gw_id] = combined_query
+            self._note_grouped_menu_poll(gw_id)
         else:
-            self._hybrid_menu_items[gw_id] = (
-                self._build_hybrid_menu_query(core_items, discovered_ids),
-            )
+            self._hybrid_menu_items[gw_id] = (combined_query,)
+            self._hybrid_menu_combined_queries.pop(gw_id, None)
         if incomplete:
             self._hybrid_menu_items_expires_at[gw_id] = (
                 time.time() + _INCOMPLETE_MENU_CACHE_TTL_SECONDS
@@ -616,6 +672,15 @@ class AristonAPI:
         self, gw_id: str, include_hybrid_items: bool = False
     ) -> list[dict[str, Any]]:
         """Get core menu items and, when requested, optional hybrid values."""
+        probe_query = self._grouped_menu_probe_query(gw_id, include_hybrid_items)
+        if probe_query is not None:
+            probed_items = self._get(
+                _menu_items_path(self.__api_url, gw_id, probe_query)
+            )
+            if probed_items:
+                self._end_grouped_menu_mode(gw_id, probe_query)
+                return probed_items
+
         cached_queries = self._get_cached_menu_queries(gw_id, include_hybrid_items)
         if cached_queries is not None:
             try:
@@ -626,6 +691,7 @@ class AristonAPI:
                         cached_items.extend(part)
             except ConnectionException as error:
                 self._handle_cached_menu_failure(gw_id, error)
+            self._note_grouped_menu_poll(gw_id)
             return cached_items
 
         core_query = MenuItemNames.core_values()
@@ -1402,6 +1468,15 @@ class AristonAPI:
         self, gw_id: str, include_hybrid_items: bool = False
     ) -> list[dict[str, Any]]:
         """Async get core menu items and optional hybrid values."""
+        probe_query = self._grouped_menu_probe_query(gw_id, include_hybrid_items)
+        if probe_query is not None:
+            probed_items = await self._async_get(
+                _menu_items_path(self.__api_url, gw_id, probe_query)
+            )
+            if probed_items:
+                self._end_grouped_menu_mode(gw_id, probe_query)
+                return probed_items
+
         cached_queries = self._get_cached_menu_queries(gw_id, include_hybrid_items)
         if cached_queries is not None:
             try:
@@ -1414,6 +1489,7 @@ class AristonAPI:
                         cached_items.extend(part)
             except ConnectionException as error:
                 self._handle_cached_menu_failure(gw_id, error)
+            self._note_grouped_menu_poll(gw_id)
             return cached_items
 
         core_query = MenuItemNames.core_values()

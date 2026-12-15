@@ -3,6 +3,7 @@
 import asyncio
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, call, patch
 
 import aiohttp
@@ -697,14 +698,11 @@ class AristonAPIRequestTests(unittest.TestCase):
 
         def run_case(is_async, failure_status):
             api = AristonAPI("user", "password", api_url="https://example.test/api/")
-            requests = []
             fail_combined = False
             fail_group_once = False
 
-            def handle(path):
+            def answer(requested):
                 nonlocal fail_group_once
-                requested = path.split("menuItems=", 1)[1]
-                requests.append(requested)
                 if requested in ("123,125,115", "127"):
                     return []
                 if fail_combined and requested == combined:
@@ -712,28 +710,10 @@ class AristonAPIRequestTests(unittest.TestCase):
                 if fail_group_once and requested == "349,348":
                     fail_group_once = False
                     raise ConnectionException(failure_status)
-                return [{"id": int(item_id)} for item_id in requested.split(",")]
-
-            async def async_handle(path, *, retry_on_http_500=True):
-                return handle(path)
-
-            def poll():
-                requests.clear()
-                try:
-                    if is_async:
-                        result = asyncio.run(
-                            api.async_get_menu_items("gw-1", include_hybrid_items=True)
-                        )
-                    else:
-                        result = api.get_menu_items("gw-1", include_hybrid_items=True)
-                except ConnectionException as error:
-                    result = error
-                return list(requests), result
+                return self._menu_items_of(requested)
 
             polls = []
-            with patch.object(api, "_get", side_effect=handle), patch.object(
-                api, "_async_get", new=AsyncMock(side_effect=async_handle)
-            ):
+            with self._menu_items_polls(api, is_async, answer) as poll:
                 polls.append(poll())
                 polls.append(poll())
                 fail_combined = True
@@ -760,6 +740,186 @@ class AristonAPIRequestTests(unittest.TestCase):
             for failure_status in (500, 550):
                 with self.subTest(is_async=is_async, failure_status=failure_status):
                     run_case(is_async, failure_status)
+
+    @staticmethod
+    def _menu_items_of(requested):
+        return [{"id": int(item_id)} for item_id in requested.split(",")]
+
+    @contextmanager
+    def _menu_items_polls(self, api, is_async, answer):
+        """Answer the menu item requests of api with answer(requested ids).
+
+        Yields poll(), which reads the menu items of "gw-1" once, sync or async,
+        and returns the requests it sent and its result, or the
+        ConnectionException it raised.
+        """
+        requests = []
+
+        def handle(path):
+            requested = path.split("menuItems=", 1)[1]
+            requests.append(requested)
+            return answer(requested)
+
+        async def async_handle(path, *, retry_on_http_500=True):
+            return handle(path)
+
+        def poll():
+            requests.clear()
+            try:
+                if is_async:
+                    result = asyncio.run(
+                        api.async_get_menu_items("gw-1", include_hybrid_items=True)
+                    )
+                else:
+                    result = api.get_menu_items("gw-1", include_hybrid_items=True)
+            except ConnectionException as error:
+                result = error
+            return list(requests), result
+
+        with patch.object(api, "_get", side_effect=handle), patch.object(
+            api, "_async_get", new=AsyncMock(side_effect=async_handle)
+        ):
+            yield poll
+
+    def _run_grouped_menu_probe(self, is_async, probe_result):
+        """Enter grouped mode, let its period end, then poll three times.
+
+        probe_result is what the combined request does when it is probed: None to
+        succeed, an HTTP status to fail with, or "empty" to return no items.
+        Returns the API, the requests of each poll and the result of each poll.
+        """
+        groups = ["123,125,115", "349,348", "337,340,341", "127"]
+        combined_query = "124,119," + ",".join(groups)
+        api = AristonAPI("user", "password", api_url="https://example.test/api/")
+        combined_answer = None
+
+        def answer(requested):
+            if requested == combined_query and combined_answer == "empty":
+                return []
+            if requested == combined_query and combined_answer is not None:
+                raise ConnectionException(combined_answer)
+            return self._menu_items_of(requested)
+
+        with self._menu_items_polls(api, is_async, answer) as poll:
+            poll()  # discovery
+            combined_answer = 500
+            poll()  # combined request fails: grouped mode starts
+            sent, _ = poll()
+            self.assertEqual(sent, ["124,119", *groups])
+            self.assertIn("gw-1", api._hybrid_menu_grouped_mode)
+
+            combined_answer = probe_result
+            api._hybrid_menu_grouped_mode["gw-1"] = 0.0  # the period is over
+            polls = [poll(), poll(), poll()]
+
+        return api, combined_query, ["124,119", *groups], polls
+
+    def test_grouped_menu_mode_ends_after_a_successful_combined_probe(self):
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api, combined_query, _, polls = self._run_grouped_menu_probe(
+                    is_async, None
+                )
+                expected_ids = [int(item_id) for item_id in combined_query.split(",")]
+                for sent, result in polls:
+                    self.assertEqual(sent, [combined_query])
+                    self.assertEqual([item["id"] for item in result], expected_ids)
+                self.assertNotIn("gw-1", api._hybrid_menu_grouped_mode)
+                self.assertNotIn("gw-1", api._hybrid_menu_combined_queries)
+
+    def test_failed_combined_probe_keeps_the_working_grouped_queries(self):
+        # 504 is the regression case: it is not one of the statuses (500/550)
+        # that invalidate the menu cache, so nothing would restore the groups.
+        for is_async in (False, True):
+            for status in (504, 500, 550, 429):
+                with self.subTest(is_async=is_async, status=status):
+                    api, combined_query, grouped, polls = (
+                        self._run_grouped_menu_probe(is_async, status)
+                    )
+                    expected_ids = [
+                        int(item_id) for item_id in combined_query.split(",")
+                    ]
+
+                    probe_sent, probe_error = polls[0]
+                    self.assertEqual(probe_sent, [combined_query])
+                    self.assertIsInstance(probe_error, ConnectionException)
+                    self.assertEqual(probe_error.args[0], status)
+
+                    # Later polls use the grouped queries, without a new probe.
+                    for sent, result in polls[1:]:
+                        self.assertEqual(sent, grouped)
+                        self.assertEqual(
+                            [item["id"] for item in result], expected_ids
+                        )
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], tuple(grouped))
+                    self.assertGreater(
+                        api._hybrid_menu_grouped_mode["gw-1"], time.time()
+                    )
+
+    def test_failed_combined_probe_is_followed_by_a_grouped_poll(self):
+        # With 30 minutes or more between two polls, every poll is already due
+        # for a probe by the clock alone. A persistent 504 on the combined
+        # request must still leave every second poll to the grouped queries.
+        groups = ["123,125,115", "349,348", "337,340,341", "127"]
+        combined_query = "124,119," + ",".join(groups)
+        grouped = ["124,119", *groups]
+        expected_ids = [int(item_id) for item_id in combined_query.split(",")]
+
+        for is_async in (False, True):
+            for minutes_between_polls in (30, 45, 180):
+                with self.subTest(
+                    is_async=is_async, minutes_between_polls=minutes_between_polls
+                ):
+                    api = AristonAPI(
+                        "user", "password", api_url="https://example.test/api/"
+                    )
+                    combined_status = None
+                    now = 1_000_000.0
+
+                    def answer(requested):
+                        if requested == combined_query and combined_status:
+                            raise ConnectionException(combined_status)
+                        return self._menu_items_of(requested)
+
+                    with self._menu_items_polls(api, is_async, answer) as poll, patch(
+                        "ariston.ariston_api.time.time", side_effect=lambda: now
+                    ):
+                        poll()  # discovery
+                        combined_status = 500
+                        poll()  # combined request fails: grouped mode starts
+                        combined_status = 504
+                        polls = []
+                        for _ in range(6):
+                            now += minutes_between_polls * 60
+                            polls.append(poll())
+
+                    # The first poll after the failure is the grouped discovery.
+                    self.assertEqual(polls[0][0], grouped)
+                    for index, (sent, result) in enumerate(polls[1:], start=1):
+                        if index % 2:
+                            self.assertEqual(sent, [combined_query], index)
+                            self.assertIsInstance(result, ConnectionException)
+                            self.assertEqual(result.args[0], 504)
+                        else:
+                            self.assertEqual(sent, grouped, index)
+                            self.assertEqual(
+                                [item["id"] for item in result], expected_ids
+                            )
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], tuple(grouped))
+
+    def test_empty_combined_probe_keeps_the_working_grouped_queries(self):
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api, combined_query, grouped, polls = self._run_grouped_menu_probe(
+                    is_async, "empty"
+                )
+                expected_ids = [int(item_id) for item_id in combined_query.split(",")]
+                self.assertEqual(polls[0][0], [combined_query, *grouped])
+                for sent, result in polls[1:]:
+                    self.assertEqual(sent, grouped)
+                for _, result in polls:
+                    self.assertEqual([item["id"] for item in result], expected_ids)
+                self.assertEqual(api._hybrid_menu_items["gw-1"], tuple(grouped))
 
     def test_grouped_menu_cache_is_kept_unchanged_on_429(self):
         grouped = ("124,119", "349,348")
