@@ -68,6 +68,21 @@ class AristonBsbDeviceTests(unittest.TestCase):
         device.data = data if data is not None else self.make_data()
         return device
 
+    def test_heat_pump_flag_follows_hp_on(self):
+        heat_pump = self.make_device({**self.make_data(), BsbDeviceProperties.HP_ON: True})
+        boiler = self.make_device()
+
+        self.assertTrue(heat_pump.has_heat_pump)
+        self.assertTrue(heat_pump.is_heating_pump_on_value)
+        self.assertFalse(boiler.has_heat_pump)
+        self.assertFalse(boiler.is_heating_pump_on_value)
+
+    def test_heat_pump_flag_is_false_when_hp_on_is_false(self):
+        device = self.make_device({**self.make_data(), BsbDeviceProperties.HP_ON: False})
+
+        self.assertTrue(device.has_heat_pump)
+        self.assertFalse(device.is_heating_pump_on_value)
+
     def test_properties_modes_and_zone_temperature_metadata(self):
         device = self.make_device()
         self.assertEqual(device.consumption_type, "Ch%2CDhw")
