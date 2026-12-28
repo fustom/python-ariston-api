@@ -138,6 +138,16 @@ class AristonBsbDevice(AristonDevice):
         return self.data.get(BsbDeviceProperties.FLAME, False)
 
     @property
+    def has_heat_pump(self) -> bool:
+        """Whether the device reports hpOn, which BSB heat pumps send instead of flame."""
+        return BsbDeviceProperties.HP_ON in self.data
+
+    @property
+    def is_heating_pump_on_value(self) -> bool:
+        """Get is heating pump on value"""
+        return self.data.get(BsbDeviceProperties.HP_ON, False)
+
+    @property
     def water_heater_current_temperature(self) -> Optional[float]:
         """Method for getting current water heater temperature."""
         return self.data.get(BsbDeviceProperties.DHW_TEMP, None)

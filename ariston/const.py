@@ -596,6 +596,8 @@ class DeviceProperties(ExtendedStrEnum):
     PLANT_MODE = "PlantMode"
     IS_FLAME_ON = "IsFlameOn"
     IS_HEATING_PUMP_ON = "IsHeatingPumpOn"
+    IS_RESISTOR_ON = "IsResistorOn"
+    IS_DHW_BOOST = "IsDhwBoost"
     HOLIDAY = "Holiday"
     OUTSIDE_TEMP = "OutsideTemp"
     WEATHER = "Weather"
